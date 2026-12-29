@@ -1,8 +1,60 @@
 use std::io::Read;
 use std::time::Duration;
 
-fn json_string(s: &str) -> String {
-    let mut out = String::from("\"");
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContentPart {
+    Text(String),
+    ImageJpegBase64(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub role: String,
+    pub parts: Vec<ContentPart>,
+}
+
+impl Message {
+    pub fn text(role: impl Into<String>, text: impl Into<String>) -> Self {
+        Message { role: role.into(), parts: vec![ContentPart::Text(text.into())] }
+    }
+
+    pub fn with_image(role: impl Into<String>, text: impl Into<String>, jpeg_b64: String) -> Self {
+        Message {
+            role: role.into(),
+            parts: vec![ContentPart::Text(text.into()), ContentPart::ImageJpegBase64(jpeg_b64)],
+        }
+    }
+
+    pub fn has_image(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, ContentPart::ImageJpegBase64(_)))
+    }
+
+    pub fn strip_images(&mut self) {
+        self.parts.retain(|p| !matches!(p, ContentPart::ImageJpegBase64(_)));
+    }
+}
+
+pub fn b64(d: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(d.len().div_ceil(3) * 4);
+    for c in d.chunks(3) {
+        let n = ((c[0] as u32) << 16)
+            | ((*c.get(1).unwrap_or(&0) as u32) << 8)
+            | (*c.get(2).unwrap_or(&0) as u32);
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+pub fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -10,7 +62,7 @@ fn json_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
@@ -18,11 +70,14 @@ fn json_string(s: &str) -> String {
     out
 }
 
-fn decode_json_string(s: &str) -> String {
-    let mut out = String::new();
+pub fn decode_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
-        if c != '\\' { out.push(c); continue; }
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
         match chars.next() {
             Some('"') => out.push('"'),
             Some('\\') => out.push('\\'),
@@ -36,7 +91,9 @@ fn decode_json_string(s: &str) -> String {
                 let h: String = chars.by_ref().take(4).collect();
                 if h.len() == 4 {
                     if let Ok(v) = u32::from_str_radix(&h, 16) {
-                        if let Some(c) = char::from_u32(v) { out.push(c); }
+                        if let Some(ch) = char::from_u32(v) {
+                            out.push(ch);
+                        }
                     }
                 }
             }
@@ -47,56 +104,199 @@ fn decode_json_string(s: &str) -> String {
     out
 }
 
-fn find_string_field(body: &str, field: &str) -> Option<String> {
+/// Find the byte offset right after `"field" :` at the top level of `s` (skipping string contents).
+fn find_field_value<'a>(s: &'a str, field: &str) -> Option<&'a str> {
     let needle = format!("\"{field}\"");
-    let mut at = body.find(&needle)?;
-    at += needle.len();
-    at += body[at..].find(':')? + 1;
-    let rest = body[at..].trim_start();
-    if !rest.starts_with('"') { return None; }
-    let bytes = rest.as_bytes();
-    let mut escaped = false;
-    let mut end = 1;
-    while end < bytes.len() {
-        if bytes[end] == b'"' && !escaped { break; }
-        if bytes[end] == b'\\' && !escaped { escaped = true; } else { escaped = false; }
-        end += 1;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut esc = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' && !esc {
+                    i += 1;
+                    break;
+                }
+                esc = bytes[i] == b'\\' && !esc;
+                i += 1;
+            }
+            if &s[start..i] == needle {
+                let rest = s[i..].trim_start();
+                if let Some(after_colon) = rest.strip_prefix(':') {
+                    return Some(after_colon.trim_start());
+                }
+            }
+        } else {
+            i += 1;
+        }
     }
-    if end == bytes.len() { return None; }
-    Some(decode_json_string(&rest[1..end]))
+    None
 }
 
-pub fn chat(endpoint: &str, model: &str, api_key: Option<&str>, messages: &[(String, String)]) -> Result<String, String> {
+pub fn json_field(s: &str, field: &str) -> Option<String> {
+    let rest = find_field_value(s, field)?;
+    if rest.starts_with('"') {
+        let bytes = rest.as_bytes();
+        let mut escaped = false;
+        let mut end = 1;
+        while end < bytes.len() {
+            if bytes[end] == b'"' && !escaped {
+                break;
+            }
+            escaped = bytes[end] == b'\\' && !escaped;
+            end += 1;
+        }
+        if end == bytes.len() {
+            return None;
+        }
+        return Some(decode_json_string(&rest[1..end]));
+    }
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
+        .collect();
+    (!token.is_empty()).then_some(token)
+}
+
+pub fn json_bool(s: &str, field: &str) -> Option<bool> {
+    let rest = find_field_value(s, field)?;
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub fn extract_content(body: &str) -> Option<String> {
+    // Prefer searching inside "message" inside "choices" so stray fields earlier don't shadow it.
+    let scope = find_field_value(body, "choices")
+        .and_then(|c| find_field_value(c, "message"))
+        .unwrap_or(body);
+    let rest = find_field_value(scope, "content")?;
+    if !rest.starts_with('"') {
+        return None;
+    }
+    json_field(scope, "content")
+}
+
+pub fn is_loopback(endpoint: &str) -> bool {
+    let rest = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"));
+    let Some(authority) = rest.and_then(|s| s.split('/').next()) else {
+        return false;
+    };
+    let authority = authority.split('?').next().unwrap_or(authority);
+    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        ipv6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+pub fn validate_endpoint(
+    endpoint: &str,
+    has_key: bool,
+    vision: bool,
+    consent_remote_screenshots: bool,
+) -> Result<(), String> {
     if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
         return Err("LLM endpoint must use http:// or https://".into());
     }
-    if api_key.is_some() && endpoint.starts_with("http://") && !is_loopback(endpoint) {
+    let local = is_loopback(endpoint);
+    if has_key && endpoint.starts_with("http://") && !local {
         return Err("refusing to send TINYDROID_AI_KEY to a non-local HTTP endpoint; use HTTPS".into());
     }
-    let msg = messages.iter().map(|(role, content)| format!("{{\"role\":{},\"content\":{}}}", json_string(role), json_string(content))).collect::<Vec<_>>().join(",");
-    let body = format!("{{\"model\":{},\"messages\":[{}],\"temperature\":0.1,\"stream\":false}}", json_string(model), msg);
+    if vision && !local && !consent_remote_screenshots {
+        return Err(
+            "refusing to send screenshots to a remote endpoint without explicit consent; pass --ai-consent-screenshots or --no-ai-vision".into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn build_request_body(model: &str, messages: &[Message]) -> String {
+    let msgs = messages
+        .iter()
+        .map(|m| {
+            let content = if !m.has_image() && m.parts.len() == 1 {
+                match &m.parts[0] {
+                    ContentPart::Text(t) => json_string(t),
+                    ContentPart::ImageJpegBase64(_) => unreachable!(),
+                }
+            } else {
+                let parts = m
+                    .parts
+                    .iter()
+                    .map(|p| match p {
+                        ContentPart::Text(t) => {
+                            format!("{{\"type\":\"text\",\"text\":{}}}", json_string(t))
+                        }
+                        ContentPart::ImageJpegBase64(b) => format!(
+                            "{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/jpeg;base64,{b}\"}}}}"
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("[{parts}]")
+            };
+            format!("{{\"role\":{},\"content\":{content}}}", json_string(&m.role))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"model\":{},\"messages\":[{msgs}],\"temperature\":0.1,\"stream\":false}}",
+        json_string(model)
+    )
+}
+
+pub fn chat(
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&str>,
+    messages: &[Message],
+    vision: bool,
+    consent_remote_screenshots: bool,
+) -> Result<String, String> {
+    let sends_image = messages.iter().any(|m| m.has_image());
+    validate_endpoint(
+        endpoint,
+        api_key.is_some(),
+        vision || sends_image,
+        consent_remote_screenshots,
+    )?;
+    let body = build_request_body(model, messages);
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(10))
+        .timeout_write(Duration::from_secs(15))
         .build();
-    let mut request = agent.post(endpoint)
+    let mut request = agent
+        .post(endpoint)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json");
-    if let Some(key) = api_key { request = request.set("Authorization", &format!("Bearer {key}")); }
+    if let Some(key) = api_key {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
     let response = request.send_string(&body).map_err(|e| match e {
         ureq::Error::Status(status, _) => format!("LLM HTTP error: {status}"),
-        ureq::Error::Transport(error) => format!("LLM request failed: {error}"),
+        ureq::Error::Transport(error) => {
+            // Never include request body, images, or credentials in error strings.
+            format!("LLM request failed: {}", error.kind())
+        }
     })?;
     let mut text = String::new();
-    response.into_reader().take(4 * 1024 * 1024).read_to_string(&mut text).map_err(|e| format!("LLM response read failed: {e}"))?;
-    find_string_field(&text, "content").ok_or_else(|| "LLM response did not contain message.content".into())
-}
-
-fn is_loopback(endpoint: &str) -> bool {
-    let Some(authority) = endpoint.strip_prefix("http://").and_then(|s| s.split('/').next()) else { return false };
-    let host = if let Some(ipv6) = authority.strip_prefix('[') { ipv6.split(']').next().unwrap_or("") } else { authority.split(':').next().unwrap_or("") };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    response
+        .into_reader()
+        .take(4 * 1024 * 1024)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("LLM response read failed: {e}"))?;
+    extract_content(&text).ok_or_else(|| "LLM response did not contain message.content".into())
 }
 
 #[cfg(test)]
@@ -105,26 +305,62 @@ mod tests {
 
     #[test]
     fn encodes_and_decodes_json_strings() {
-        let value = "quotes: \" slash: \\ newline:\n";
-        assert_eq!(decode_json_string(&json_string(value)[1..json_string(value).len() - 1]), value);
+        let value = "quotes: \" slash: \\ newline:\n tab:\t";
+        let enc = json_string(value);
+        assert_eq!(decode_json_string(&enc[1..enc.len() - 1]), value);
     }
 
     #[test]
-    fn extracts_openai_message_content() {
-        let response = r#"{"choices":[{"message":{"role":"assistant","content":"{\"tool\":\"done\",\"summary\":\"ok\"}"}}]}"#;
-        assert_eq!(find_string_field(response, "content").as_deref(), Some(r#"{"tool":"done","summary":"ok"}"#));
+    fn extracts_openai_message_content_and_ignores_other_fields() {
+        let response = r#"{"meta":{"content":"wrong"},"choices":[{"message":{"role":"assistant","reasoning_content":"thinking","content":"{\"tool\":\"done\",\"summary\":\"ok\"}"}}]}"#;
+        assert_eq!(
+            extract_content(response).as_deref(),
+            Some(r#"{"tool":"done","summary":"ok"}"#)
+        );
+        let null_content = r#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#;
+        assert_eq!(extract_content(null_content), None);
     }
 
     #[test]
-    fn rejects_non_http_endpoints() {
-        assert!(chat("ftp://localhost/chat", "model", None, &[]).is_err());
+    fn builds_text_and_vision_request_bodies() {
+        let text_only = vec![Message::text("system", "hello")];
+        let b1 = build_request_body("m", &text_only);
+        assert!(b1.contains(r#""content":"hello""#));
+        assert!(!b1.contains("image_url"));
+
+        let vision = vec![Message::with_image("user", "look", "AAAA".into())];
+        let b2 = build_request_body("m", &vision);
+        assert!(b2.contains(r#""type":"image_url""#));
+        assert!(b2.contains("data:image/jpeg;base64,AAAA"));
     }
 
     #[test]
-    fn refuses_credentials_over_remote_http() {
-        assert!(chat("http://example.com/v1/chat/completions", "model", Some("not-a-real-key"), &[]).unwrap_err().contains("use HTTPS"));
-        assert!(is_loopback("http://127.0.0.1:11434/v1/chat/completions"));
-        assert!(is_loopback("http://[::1]:11434/v1/chat/completions"));
+    fn rejects_non_http_and_enforces_key_and_screenshot_consent() {
+        assert!(validate_endpoint("ftp://localhost/chat", false, false, false).is_err());
+        assert!(
+            validate_endpoint("http://example.com/v1/chat/completions", true, false, false)
+                .unwrap_err()
+                .contains("use HTTPS")
+        );
+        assert!(
+            validate_endpoint("https://example.com/v1/chat/completions", true, true, false)
+                .unwrap_err()
+                .contains("consent")
+        );
+        assert!(validate_endpoint("https://example.com/v1/chat/completions", true, true, true).is_ok());
+        assert!(validate_endpoint("https://example.com/v1/chat/completions", true, false, false).is_ok());
+        assert!(validate_endpoint("http://127.0.0.1:11434/v1/chat/completions", true, true, false).is_ok());
+        assert!(validate_endpoint("http://[::1]:11434/v1/chat/completions", false, true, false).is_ok());
+        assert!(validate_endpoint("https://localhost:8443/v1/chat/completions", true, true, false).is_ok());
         assert!(!is_loopback("http://127.0.0.2/v1/chat/completions"));
+    }
+
+    #[test]
+    fn base64_encodes_properly() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foo"), "Zm9v");
+        assert_eq!(b64(b"foobar"), "Zm9vYmFy");
     }
 }
