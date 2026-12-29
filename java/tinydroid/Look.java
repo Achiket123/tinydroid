@@ -1,12 +1,93 @@
 package tinydroid;
 
 import android.graphics.Rect;
+import android.text.InputType;
+import android.text.method.PasswordTransformationMethod;
 import android.util.Log;
 import android.view.*;
 import android.widget.TextView;
 
 /** Prints what is on the screen, for the script command "views". Whoever asks has been asked himself first: core/src/robot.rs */
 final class Look {
+    private static final int AI_MAX_ELEMENTS = 120;
+    private static final int AI_MAX_CHARS = 16000;
+
+    static void aiViews(String unused) {
+        StringBuilder s = new StringBuilder();
+        int[] next = { 0 };
+        WindowManagerGlobal g = WindowManagerGlobal.getInstance();
+        for (String n : g.getViewRootNames()) {
+            if (s.length() >= AI_MAX_CHARS || next[0] >= AI_MAX_ELEMENTS) break;
+            aiTree(g.getRootView(n), 0, next, s);
+        }
+        Sys.host("ai-view " + s);
+    }
+
+    private static void aiTree(View v, int depth, int[] next, StringBuilder s) {
+        if (v == null || depth > 50 || next[0] >= AI_MAX_ELEMENTS || s.length() >= AI_MAX_CHARS || v.getVisibility() != View.VISIBLE || v.getAlpha() == 0) return;
+        Rect r = new Rect();
+        if (!v.getGlobalVisibleRect(r) || r.isEmpty()) return;
+        String label = "";
+        boolean password = false;
+        if (v instanceof TextView) {
+            TextView t = (TextView) v;
+            int variation = t.getInputType() & 0xff0;
+            password = t.getTransformationMethod() instanceof PasswordTransformationMethod
+                    || variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    || variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                    || variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+            if (!password) label = aiSafe(t.getText());
+        }
+        if (label.isEmpty() && v.getContentDescription() != null) label = aiSafe(v.getContentDescription());
+        String role = v.getClass().getSimpleName();
+        if (role.isEmpty()) role = "View";
+        aiAdd(r, role, label, v.isEnabled(), v.isClickable(), v.isLongClickable(), v.isFocusable(), v.isSelected(), password, next, s);
+
+        android.view.accessibility.AccessibilityNodeProvider p = v.getAccessibilityNodeProvider();
+        if (p != null && next[0] < AI_MAX_ELEMENTS) aiNode(p, android.view.accessibility.AccessibilityNodeProvider.HOST_VIEW_ID, 0, next, s);
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount() && next[0] < AI_MAX_ELEMENTS && s.length() < AI_MAX_CHARS; i++) aiTree(group.getChildAt(i), depth + 1, next, s);
+        }
+    }
+
+    private static void aiNode(android.view.accessibility.AccessibilityNodeProvider p, int id, int depth, int[] next, StringBuilder s) {
+        if (depth > 50 || next[0] >= AI_MAX_ELEMENTS || s.length() >= AI_MAX_CHARS) return;
+        android.view.accessibility.AccessibilityNodeInfo n = p.createAccessibilityNodeInfo(id);
+        if (n == null) return;
+        Rect r = new Rect();
+        n.getBoundsInScreen(r);
+        if (id != android.view.accessibility.AccessibilityNodeProvider.HOST_VIEW_ID && n.isVisibleToUser() && !r.isEmpty()) {
+            boolean password = n.isPassword();
+            CharSequence text = n.getText() != null ? n.getText() : n.getContentDescription();
+            aiAdd(r, aiSafe(n.getClassName()), password ? "" : aiSafe(text), n.isEnabled(), n.isClickable(), n.isLongClickable(), n.isFocusable(), n.isSelected(), password, next, s);
+        }
+        for (int i = 0; i < n.getChildCount() && next[0] < AI_MAX_ELEMENTS && s.length() < AI_MAX_CHARS; i++) {
+            int child = android.view.accessibility.AccessibilityNodeInfo.getVirtualDescendantId(n.getChildId(i));
+            if (child != android.view.accessibility.AccessibilityNodeProvider.HOST_VIEW_ID) aiNode(p, child, depth + 1, next, s);
+        }
+        n.recycle();
+    }
+
+    private static void aiAdd(Rect r, String role, String label, boolean enabled, boolean clickable, boolean longClickable, boolean focusable, boolean selected, boolean password, int[] next, StringBuilder s) {
+        if (next[0] >= AI_MAX_ELEMENTS || s.length() >= AI_MAX_CHARS) return;
+        if (s.length() > 0) s.append('\n');
+        s.append(next[0]++).append('\t').append(r.left).append('\t').append(r.top).append('\t').append(r.right).append('\t').append(r.bottom)
+                .append('\t').append(enabled ? 'e' : '-').append(clickable ? 'c' : '-').append(longClickable ? 'l' : '-').append(focusable ? 'f' : '-').append(selected ? 's' : '-')
+                .append('\t').append(aiSafe(role)).append('\t').append(password ? "[redacted]" : aiSafe(label));
+    }
+
+    private static String aiSafe(CharSequence value) {
+        if (value == null) return "";
+        StringBuilder s = new StringBuilder();
+        for (int i = 0; i < value.length() && s.length() < 120; i++) {
+            char c = value.charAt(i);
+            s.append(c < 32 || c == '\t' || c == '|' ? ' ' : c);
+        }
+        return s.toString().trim();
+    }
+
     static void views(String only) {
         WindowManagerGlobal g = WindowManagerGlobal.getInstance();
         for (String n : g.getViewRootNames()) { Log.w("views", "== " + n); tree(g.getRootView(n), 0, only); }
