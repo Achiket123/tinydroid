@@ -50,6 +50,23 @@ ocr:
   language: eng
   timeout_ms: 5000
 
+# Deterministic graph exploration (explore command, no LLM key needed):
+#   .\tinydroid.exe --serve 8080 --net --ai-package com.example.contacts_manager explore "Contacts manager"
+# Screen = node, button = edge (view tree + OCR boxes). Safe mode records
+# destructive/caution/external/needs-input edges instead of tapping them.
+# Runs land in output_dir/explore-<timestamp>-<app>/ with graph.json,
+# report.html, events.jsonl, replay.jsonl and node/edge frames.
+explore:
+  max_depth: 4
+  max_nodes: 50
+  max_actions: 200
+  timeout_secs: 600
+  output_dir: runs
+  safe_mode: true
+  allow_destructive: false
+  allow_external: false
+  scroll_edges: true
+
 vision: true
 consent_screenshots: true
 memory: memory.jsonl

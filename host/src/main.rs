@@ -33,6 +33,7 @@ mod web;
 mod card;
 mod vault;
 mod ai;
+mod ai_explore;
 mod ai_config;
 mod ai_ocr;
 mod ai_agent;
@@ -175,7 +176,7 @@ fn become_(open: &str, script: &str, age: f64, keep: Option<String>, m: &mut Mac
     v.push(age.to_string());
     // An AI run in the restart script must resume step/task in the new
     // process, not restart at step 1 (state file path rides the env).
-    let script_has_ai = script.split(';').any(|c| c.trim().starts_with("ai "));
+    let script_has_ai = script.split(';').any(|c| { let c = c.trim(); c.starts_with("ai ") || c.starts_with("explore ") || c == "explore" });
     if script_has_ai { v.push("--ai-resume".into()); }
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -183,7 +184,7 @@ fn become_(open: &str, script: &str, age: f64, keep: Option<String>, m: &mut Mac
         else if x == "--link" { break; }
         // The positional ai "GOAL" would override --script and restart the
         // AI run from step 1 in the new app; the script already carries it.
-        else if x == "ai" { a.next(); }
+        else if x == "ai" || x == "explore" || x == "--ai-explore" { a.next(); }
         else if x == "--ai-resume" { /* re-added above when the script has ai */ }
         else { v.push(x); }
     }
@@ -202,6 +203,14 @@ const FIRST: &str = "  (nothing)        a window with the home screen; --offline
 const FIRST: &str = "";
 const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   ai \"GOAL\"        use the configured model to automate a debuggable app; with --serve, watch it live
+  explore \"APP\"    deterministic graph exploration, no LLM: screen=node, button=edge (tree+OCR),
+                   traverses reachable screens safely and records graph/report/frames under runs/
+                   e.g. tinydroid --serve 8080 --net --ai-package com.example.contacts_manager explore \"Contacts manager\"
+  --explore-max-depth N / --explore-max-nodes N / --explore-max-actions N / --explore-timeout SECS
+  --explore-output DIR / --explore-safe-mode / --no-explore-safe-mode
+  --explore-allow-destructive / --explore-allow-external / --no-explore-scroll
+                   exploration limits/safety (defaults: depth 4, nodes 50, actions 200, timeout 600,
+                   safe mode on: destructive/caution/external/needs-input edges recorded, not tapped)
   --ai-endpoint URL OpenAI-compatible endpoint; Groq: https://api.groq.com/openai/v1/chat/completions
   --ai-model NAME  model name sent to the endpoint (default local; required by Groq)
   --ai-max-steps N maximum AI actions (default 40)
@@ -248,22 +257,29 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, ai_endpoint: String, ai_model: String, ai_max_steps: usize, ai_timeout: u64, ai_settle_secs: u64, ai_save: Option<String>, ai_replay: Option<String>, ai_vision: bool, ai_consent_screenshots: bool, ai_package: Option<String>, ai_report: Option<String>, ai_memory: Option<String>, ai_screenshot_dir: String, ai_resume: bool, ai_api_key_env: String, ai_min_interval_secs: u64, ai_unlimited_tokens: bool, ai_screenshot_max_dim: usize, ai_screenshot_quality: i32, ai_screenshot_max_bytes: usize, ai_watcher_enabled: bool, ai_watcher_fps: u32, ai_watcher_threshold_pct: f64, ai_watcher_stable_ms: u64, ai_watcher_max_wait_ms: u64, ai_ocr_mode: ai_ocr::OcrMode, ai_ocr_command: String, ai_ocr_language: String, ai_ocr_timeout_ms: u64, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, ai_endpoint: String, ai_model: String, ai_max_steps: usize, ai_timeout: u64, ai_settle_secs: u64, ai_save: Option<String>, ai_replay: Option<String>, ai_vision: bool, ai_consent_screenshots: bool, ai_package: Option<String>, ai_report: Option<String>, ai_memory: Option<String>, ai_screenshot_dir: String, ai_resume: bool, ai_api_key_env: String, ai_min_interval_secs: u64, ai_unlimited_tokens: bool, ai_screenshot_max_dim: usize, ai_screenshot_quality: i32, ai_screenshot_max_bytes: usize, ai_watcher_enabled: bool, ai_watcher_fps: u32, ai_watcher_threshold_pct: f64, ai_watcher_stable_ms: u64, ai_watcher_max_wait_ms: u64, ai_ocr_mode: ai_ocr::OcrMode, ai_ocr_command: String, ai_ocr_language: String, ai_ocr_timeout_ms: u64, explore: ai_explore::ExploreSettings, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// The kinds of --trace, by name
 fn traces(v: &str) -> u32 { v.split(',').map(|t| match t { "class" => T_CLASS, "call" => T_CALL, "exc" => T_EXC, "native" => T_NATIVE, "gc" => T_GC, "thread" => T_THREAD, "jni" => T_JNI, "svc" => T_SVC, "step" => T_STEP, "slow" => T_SLOW, _ => 0 }).fold(0, |x, y| x | y) }
-fn serve_ai_goal(cmds: &[String]) -> Result<Option<&str>, String> {
+/// Startup command for --serve: ("ai", goal) or ("explore", label).
+fn serve_ai_goal(cmds: &[String]) -> Result<Option<(&str, &str)>, String> {
     if cmds.is_empty() { return Ok(None); }
-    // After an app Open the restart script is "wait N; ai GOAL": the wait is
-    // the leftover settle time, the AI run then resumes in the new app.
+    // After an app Open the restart script is "wait N; ai GOAL" (or
+    // "wait N; explore APP"): the wait is the leftover settle time, the
+    // run then resumes in the new app.
     let mut rest = cmds;
     while rest.first().is_some_and(|c| c.trim().starts_with("wait ")) { rest = &rest[1..]; }
     if rest.is_empty() { return Ok(None); }
     if rest.len() != 1 { return Err("with --serve, only one startup AI command is supported".into()); }
-    let Some(goal) = rest[0].strip_prefix("ai ") else {
-        return Err("with --serve, the startup script must begin with ai \"GOAL\"".into());
-    };
-    if goal.trim().is_empty() { return Err("ai requires a goal".into()); }
-    Ok(Some(goal.trim()))
+    if let Some(goal) = rest[0].strip_prefix("ai ") {
+        if goal.trim().is_empty() { return Err("ai requires a goal".into()); }
+        return Ok(Some(("ai", goal.trim())));
+    }
+    if let Some(label) = rest[0].strip_prefix("explore ") {
+        if label.trim().is_empty() { return Err("explore requires an app label".into()); }
+        return Ok(Some(("explore", label.trim())));
+    }
+    if rest[0].trim() == "explore" { return Ok(Some(("explore", "app"))); }
+    Err("with --serve, the startup script must begin with ai \"GOAL\" or explore \"APP\"".into())
 }
 #[cfg(test)]
 mod serve_script_tests {
@@ -272,13 +288,19 @@ mod serve_script_tests {
     #[test]
     fn accepts_one_ai_goal() {
         let commands = vec!["ai  inspect screen ".to_string()];
-        assert_eq!(serve_ai_goal(&commands), Ok(Some("inspect screen")));
+        assert_eq!(serve_ai_goal(&commands), Ok(Some(("ai", "inspect screen"))));
     }
 
     #[test]
     fn accepts_wait_before_ai_goal_after_app_open() {
         let commands = vec!["wait 250".to_string(), "ai inspect screen".to_string()];
-        assert_eq!(serve_ai_goal(&commands), Ok(Some("inspect screen")));
+        assert_eq!(serve_ai_goal(&commands), Ok(Some(("ai", "inspect screen"))));
+    }
+
+    #[test]
+    fn accepts_explore_label() {
+        let commands = vec!["wait 250".to_string(), "explore Contacts manager".to_string()];
+        assert_eq!(serve_ai_goal(&commands), Ok(Some(("explore", "Contacts manager"))));
     }
 
     #[test]
@@ -294,7 +316,7 @@ mod serve_script_tests {
     }
 }
 fn ai_run_config(o: &Opt, run_signal: Option<Arc<Mutex<RunSignal>>>) -> ai::Config {
-    ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, timeout_secs: o.ai_timeout, settle_secs: o.ai_settle_secs, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), memory: o.ai_memory.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), api_key_env: o.ai_api_key_env.clone(), min_interval_secs: o.ai_min_interval_secs, unlimited_tokens: o.ai_unlimited_tokens, screenshot_max_dim: o.ai_screenshot_max_dim, screenshot_quality: o.ai_screenshot_quality, screenshot_max_bytes: o.ai_screenshot_max_bytes, watcher_enabled: o.ai_watcher_enabled, watcher_fps: o.ai_watcher_fps, watcher_threshold_pct: o.ai_watcher_threshold_pct, watcher_stable_ms: o.ai_watcher_stable_ms, watcher_max_wait_ms: o.ai_watcher_max_wait_ms, ocr_mode: o.ai_ocr_mode, ocr_command: o.ai_ocr_command.clone(), ocr_language: o.ai_ocr_language.clone(), ocr_timeout_ms: o.ai_ocr_timeout_ms, resume: o.ai_resume, controls: ai::shared_controls().clone(), run_signal }
+    ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, timeout_secs: o.ai_timeout, settle_secs: o.ai_settle_secs, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), memory: o.ai_memory.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), api_key_env: o.ai_api_key_env.clone(), min_interval_secs: o.ai_min_interval_secs, unlimited_tokens: o.ai_unlimited_tokens, screenshot_max_dim: o.ai_screenshot_max_dim, screenshot_quality: o.ai_screenshot_quality, screenshot_max_bytes: o.ai_screenshot_max_bytes, watcher_enabled: o.ai_watcher_enabled, watcher_fps: o.ai_watcher_fps, watcher_threshold_pct: o.ai_watcher_threshold_pct, watcher_stable_ms: o.ai_watcher_stable_ms, watcher_max_wait_ms: o.ai_watcher_max_wait_ms, ocr_mode: o.ai_ocr_mode, ocr_command: o.ai_ocr_command.clone(), ocr_language: o.ai_ocr_language.clone(), ocr_timeout_ms: o.ai_ocr_timeout_ms, resume: o.ai_resume, explore: o.explore.clone(), controls: ai::shared_controls().clone(), run_signal }
 }
 fn main() {
     // Isolated LLM HTTP worker: a fresh copy of this exe that only does the
@@ -310,7 +332,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 40, ai_timeout: 600, ai_settle_secs: 4, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_memory: None, ai_screenshot_dir: "ai-screenshots".into(), ai_resume: false, ai_api_key_env: "TINYDROID_AI_KEY".into(), ai_min_interval_secs: 12, ai_unlimited_tokens: false, ai_screenshot_max_dim: 480, ai_screenshot_quality: 35, ai_screenshot_max_bytes: 12 * 1024, ai_watcher_enabled: true, ai_watcher_fps: 5, ai_watcher_threshold_pct: 1.0, ai_watcher_stable_ms: 700, ai_watcher_max_wait_ms: 8000, ai_ocr_mode: ai_ocr::OcrMode::Auto, ai_ocr_command: "tesseract".into(), ai_ocr_language: "eng".into(), ai_ocr_timeout_ms: 5000, cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 40, ai_timeout: 600, ai_settle_secs: 4, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_memory: None, ai_screenshot_dir: "ai-screenshots".into(), ai_resume: false, ai_api_key_env: "TINYDROID_AI_KEY".into(), ai_min_interval_secs: 12, ai_unlimited_tokens: false, ai_screenshot_max_dim: 480, ai_screenshot_quality: 35, ai_screenshot_max_bytes: 12 * 1024, ai_watcher_enabled: true, ai_watcher_fps: 5, ai_watcher_threshold_pct: 1.0, ai_watcher_stable_ms: 700, ai_watcher_max_wait_ms: 8000, ai_ocr_mode: ai_ocr::OcrMode::Auto, ai_ocr_command: "tesseract".into(), ai_ocr_language: "eng".into(), ai_ocr_timeout_ms: 5000, explore: ai_explore::ExploreSettings::default(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     // config.yaml first, CLI flags override it below.
     let explicit_config = a.windows(2).find(|w| w[0] == "--config" || w[0] == "--ai-config").map(|w| w[1].clone());
@@ -341,6 +363,15 @@ fn main() {
             if let Some(v) = c.ocr_command { if !v.trim().is_empty() { o.ai_ocr_command = v; } }
             if let Some(v) = c.ocr_language { o.ai_ocr_language = v; }
             if let Some(v) = c.ocr_timeout_ms { o.ai_ocr_timeout_ms = v.clamp(250, 30_000); }
+            if let Some(v) = c.explore_max_depth { o.explore.max_depth = v; }
+            if let Some(v) = c.explore_max_nodes { o.explore.max_nodes = v; }
+            if let Some(v) = c.explore_max_actions { o.explore.max_actions = v; }
+            if let Some(v) = c.explore_timeout_secs { o.explore.timeout_secs = v; }
+            if let Some(v) = c.explore_output_dir { o.explore.output_dir = v; }
+            if let Some(v) = c.explore_safe_mode { o.explore.safe_mode = v; }
+            if let Some(v) = c.explore_allow_destructive { o.explore.allow_destructive = v; }
+            if let Some(v) = c.explore_allow_external { o.explore.allow_external = v; }
+            if let Some(v) = c.explore_scroll_edges { o.explore.scroll_edges = v; }
             if c.package.is_some() { o.ai_package = c.package; }
             if c.report.is_some() { o.ai_report = c.report; }
             if c.save.is_some() { o.ai_save = c.save; }
@@ -422,6 +453,18 @@ fn main() {
             "--ai-ocr-command" => o.ai_ocr_command = v,
             "--ai-ocr-language" | "--ai-ocr-lang" => o.ai_ocr_language = v,
             "--ai-ocr-timeout-ms" => o.ai_ocr_timeout_ms = v.parse().unwrap_or(5000).clamp(250, 30_000),
+            "--explore-max-depth" | "--ai-explore-max-depth" => o.explore.max_depth = v.parse().unwrap_or(4),
+            "--explore-max-nodes" | "--ai-explore-max-nodes" => o.explore.max_nodes = v.parse().unwrap_or(50),
+            "--explore-max-actions" | "--explore-max-edges" | "--ai-explore-max-actions" => o.explore.max_actions = v.parse().unwrap_or(200),
+            "--explore-timeout" | "--ai-explore-timeout" => o.explore.timeout_secs = v.parse().unwrap_or(600),
+            "--explore-output" | "--explore-output-dir" | "--ai-explore-output" => o.explore.output_dir = v,
+            "--explore-safe-mode" => { o.explore.safe_mode = true; i -= 1; }
+            "--no-explore-safe-mode" => { o.explore.safe_mode = false; i -= 1; }
+            "--explore-allow-destructive" => { o.explore.allow_destructive = true; i -= 1; }
+            "--explore-allow-external" => { o.explore.allow_external = true; i -= 1; }
+            "--explore-scroll" => { o.explore.scroll_edges = true; i -= 1; }
+            "--no-explore-scroll" => { o.explore.scroll_edges = false; i -= 1; }
+            "--ai-explore" => { ai_command = true; o.script = format!("explore {}", if v.is_empty() || v.starts_with("--") { i -= 1; "app".to_string() } else { v }); }
             "--sys" => o.sys = v,
             "--data" => o.data = v,
             "--share" => o.share = v,
@@ -448,6 +491,7 @@ fn main() {
             "--trace" if cfg!(feature = "trace") => o.trace = traces(&v),
             "--raw" if cfg!(feature = "trace") => { raw = a[i - 1..].to_vec(); break; }
             "ai" => { ai_command = true; o.script = format!("ai {}", v); }
+            "explore" => { ai_command = true; o.script = format!("explore {}", if v.is_empty() || v.starts_with("--") { i -= 1; "app".to_string() } else { v }); }
             "--help" | "-h" => { println!("tinydroid [options] [app.apk]\n{FIRST}{HELP}"); return; }
             s if s.starts_with("--") => { eprintln!("unknown option {s}\n{FIRST}{HELP}"); std::process::exit(2); }
             s => { o.apk = s.into(); i -= 1; }
@@ -668,7 +712,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
                 let left = end.saturating_sub(m.vm.host.now()) / 1_000_000;
                 // If the current command is the AI run, it continues in the
                 // new app process (resuming step/task); other commands are done.
-                let from = if cmds.get(at.get()).is_some_and(|c| c.trim().starts_with("ai ")) { at.get() } else { at.get() + 1 };
+                let from = if cmds.get(at.get()).is_some_and(|c| { let c = c.trim(); c.starts_with("ai ") || c.starts_with("explore ") || c == "explore" }) { at.get() } else { at.get() + 1 };
                 let rest = std::iter::once(format!("wait {left}")).chain(cmds[from..].iter().cloned()).collect::<Vec<_>>().join("; ");
                 let fds = page.as_ref().and_then(|w| w.borrow().keep());
                 become_(&to, &rest, t0.elapsed().as_secs_f64(), fds, m, &mut adb, &mut None);
@@ -685,15 +729,20 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
         }
     };
     if page.is_some() {
-        if let Some(goal) = serve_ai_goal(&cmds)? {
+        if let Some((kind, goal)) = serve_ai_goal(&cmds)? {
             let config = ai_run_config(&o, Some(run_signal_clone.clone()));
             at.set(0);
             // exposed to JS via WebSocket; the AI loop writes transcript/status messages
             let _ = page.as_ref().map(|p| p.borrow_mut().tell(&format!("ai-goal {}", goal)));
+            if kind == "explore" {
+                let summary = ai::run_explore(&mut m, goal, &config, &mut run_for, ai_view.clone())?;
+                let _ = page.as_ref().map(|p| p.borrow_mut().tell(&format!("ai-status {summary}")));
+            } else {
             ai::run(&mut m, goal, &config, &mut run_for, ai_view.clone())?;
+            }
             // After ai::run completes, check if a crash occurred and report result
             let signal = run_signal.lock().unwrap();
-            if signal.crash.is_some() {
+            if kind != "explore" && signal.crash.is_some() {
                 let summary = format!("AI run crashed: {}", signal.crash.as_deref().unwrap());
                 eprintln!("{summary}");
                 let _ = page.as_ref().map(|p| p.borrow_mut().tell(&format!("ai-status {summary}")));
@@ -754,6 +803,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
         macro_rules! hand { () => { match m.robot() { Ok(r) => r, Err(e) => { leave(&mut m); return Err(format!("{}: {e}", w[0])); } } } }
         match w[0] {
             "ai" => ai::run(&mut m, c[3..].trim(), &ai_run_config(&o, Some(run_signal_clone.clone())), &mut run_for, ai_view.clone())?,
+            "explore" => { ai::run_explore(&mut m, c[7..].trim(), &ai_run_config(&o, Some(run_signal_clone.clone())), &mut run_for, ai_view.clone())?; }
             "wait" => run_for(&mut m, f(1) as u64, false),
             // the test app (tests/suite), for as long as it takes
             "suite" => { let e = std::time::Instant::now() + std::time::Duration::from_millis(f(1) as u64); while !SUITE.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < e { run_for(&mut m, 100, false); } run_for(&mut m, 300, false); }

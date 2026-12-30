@@ -14,3 +14,4 @@ openjdk-classes-src.tar.gz
 
 # local AI config (copy of config.example.yaml, may name your endpoint/key env)
 config.yaml
+runs/

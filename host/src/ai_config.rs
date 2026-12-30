@@ -39,6 +39,15 @@ pub struct FileConfig {
     pub ocr_command: Option<String>,
     pub ocr_language: Option<String>,
     pub ocr_timeout_ms: Option<u64>,
+    pub explore_max_depth: Option<usize>,
+    pub explore_max_nodes: Option<usize>,
+    pub explore_max_actions: Option<usize>,
+    pub explore_timeout_secs: Option<u64>,
+    pub explore_output_dir: Option<String>,
+    pub explore_safe_mode: Option<bool>,
+    pub explore_allow_destructive: Option<bool>,
+    pub explore_allow_external: Option<bool>,
+    pub explore_scroll_edges: Option<bool>,
     pub package: Option<String>,
     pub report: Option<String>,
     pub save: Option<String>,
@@ -98,7 +107,7 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
         }
         if indent == 0 { section.clear(); }
         // Nested screenshot/watcher/ocr keys get their section prefix; ai: is transparent.
-        let key = if (section == "screenshot" || section == "watcher" || section == "ocr") && !key.starts_with(&format!("{section}_")) {
+        let key = if (section == "screenshot" || section == "watcher" || section == "ocr" || section == "explore") && !key.starts_with(&format!("{section}_")) {
             format!("{section}_{key}")
         } else { key };
         let bad = |what: &str| format!("line {line_no}: {key} must be {what}, got {value:?}");
@@ -153,6 +162,15 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
                 let secs: u64 = value.parse().map_err(|_| bad("a whole number"))?;
                 c.ocr_timeout_ms = Some(secs.saturating_mul(1000));
             }
+            "explore_max_depth" | "ai_explore_max_depth" => z(&mut c.explore_max_depth)?,
+            "explore_max_nodes" | "ai_explore_max_nodes" => z(&mut c.explore_max_nodes)?,
+            "explore_max_actions" | "explore_max_edges" | "ai_explore_max_actions" => z(&mut c.explore_max_actions)?,
+            "explore_timeout_secs" | "explore_timeout" | "ai_explore_timeout_secs" => u(&mut c.explore_timeout_secs)?,
+            "explore_output_dir" | "explore_output" | "explore_dir" | "ai_explore_output_dir" => c.explore_output_dir = Some(s()),
+            "explore_safe_mode" | "explore_safe" | "ai_explore_safe_mode" => b(&mut c.explore_safe_mode)?,
+            "explore_allow_destructive" | "ai_explore_allow_destructive" => b(&mut c.explore_allow_destructive)?,
+            "explore_allow_external" | "ai_explore_allow_external" => b(&mut c.explore_allow_external)?,
+            "explore_scroll_edges" | "explore_scroll" | "ai_explore_scroll_edges" => b(&mut c.explore_scroll_edges)?,
             "package" | "ai_package" => c.package = Some(s()),
             "report" | "ai_report" => c.report = Some(s()),
             "save" | "ai_save" => c.save = Some(s()),
@@ -204,6 +222,14 @@ mod tests {
         assert_eq!(o.ocr_timeout_ms, Some(4000));
         assert_eq!(parse("ocr: off\n").unwrap().ocr_mode.as_deref(), Some("off"));
         assert_eq!(parse("ocr: true\n").unwrap().ocr_mode.as_deref(), Some("on"));
+        let x = parse("explore:\n  max_depth: 3\n  max_nodes: 25\n  max_actions: 90\n  timeout_secs: 300\n  output_dir: runs\n  safe_mode: true\n  allow_destructive: false\n  allow_external: false\n  scroll_edges: yes\n").unwrap();
+        assert_eq!(x.explore_max_depth, Some(3));
+        assert_eq!(x.explore_max_nodes, Some(25));
+        assert_eq!(x.explore_max_actions, Some(90));
+        assert_eq!(x.explore_timeout_secs, Some(300));
+        assert_eq!(x.explore_output_dir.as_deref(), Some("runs"));
+        assert_eq!(x.explore_safe_mode, Some(true));
+        assert_eq!(x.explore_scroll_edges, Some(true));
     }
 
     #[test]

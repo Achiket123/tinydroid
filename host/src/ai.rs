@@ -1,4 +1,5 @@
 use crate::ai_agent::{Assertion, Memory, Report as AgentReport, StepRecord, Task, hash_text};
+use crate::ai_explore::{self, EdgeRecord, EdgeStatus, ExploreSettings, Graph, NodeRecord, Safety};
 use crate::ai_http;
 use crate::ai_ocr::{self, OcrError, OcrMode, OcrResult};
 use tinydroid_core::machine::Machine;
@@ -56,6 +57,8 @@ pub struct Config {
     /// True when this process is the re-exec after an app Open: resume
     /// step/task from the state file instead of restarting at step 1.
     pub resume: bool,
+    /// Deterministic graph exploration settings (explore command).
+    pub explore: ExploreSettings,
     pub controls: Controls,
     pub run_signal: Option<Arc<Mutex<RunSignal>>>,
 }
@@ -1543,6 +1546,570 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
     Err(summary)
 }
+
+// ---------- deterministic graph exploration (explore command) ----------
+//
+// Screen = node, button = edge. No LLM: edges come from the generic view
+// tree and OCR boxes on the stable watcher keyframe, traversal is DFS over
+// the frontier, and every node/edge/action/result is recorded to a run
+// folder (graph.json, events.jsonl, report.html, replay.jsonl, frames).
+// State is persisted after every step, so the app-launch re-exec (become_)
+// resumes the same graph instead of restarting exploration.
+
+struct ScreenObs {
+    tree: String,
+    ocr: Option<OcrResult>,
+    fingerprint: String,
+    title: String,
+    tree_empty: bool,
+    tree_text: String,
+    ocr_text: String,
+    captured: CapturedScreen,
+}
+impl ScreenObs {
+    fn all_text(&self) -> String { format!("{} {}", self.tree_text, self.ocr_text) }
+}
+
+struct Explorer {
+    graph: Graph,
+    dir: std::path::PathBuf,
+    settings: ExploreSettings,
+    memory: Memory,
+    ocr_warned: bool,
+    started: Instant,
+}
+
+impl Explorer {
+    fn event(&mut self, controls: &Controls, kind: &str, text: &str) {
+        let line = format!(
+            "{{\"ts_ms\":{},\"type\":{},\"text\":{},\"coverage\":{}}}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+            ai_http::json_string(kind), ai_http::json_string(text),
+            ai_http::json_string(&self.graph.coverage().summary()),
+        );
+        self.graph.events.push(line);
+        push_event(controls, "explore", &format!("{kind}: {text}"));
+        set_status(controls, &format!("explore {} | {}", self.graph.label, self.graph.coverage().summary()));
+    }
+    fn persist(&self) {
+        let _ = std::fs::create_dir_all(self.dir.join("nodes"));
+        let _ = std::fs::create_dir_all(self.dir.join("edges"));
+        let dir_text = self.dir.to_string_lossy().into_owned();
+        let _ = std::fs::write(self.dir.join("state.txt"), ai_explore::encode_state(&self.graph, &dir_text));
+        let _ = std::fs::write(self.dir.join("graph.json"), ai_explore::graph_json(&self.graph, &self.settings));
+        let _ = std::fs::write(self.dir.join("manifest.json"), ai_explore::manifest_json(&self.graph, &self.settings, &dir_text));
+        let _ = std::fs::write(self.dir.join("events.jsonl"), self.graph.events.join("\n") + "\n");
+        let _ = std::fs::write(self.dir.join("replay.jsonl"), self.graph.replay.join("\n") + if self.graph.replay.is_empty() { "" } else { "\n" });
+        let _ = std::fs::write(self.dir.join("report.html"), ai_explore::report_html(&self.graph, &self.settings));
+    }
+    fn save_frame(&self, obs: &ScreenObs, rel: &str) {
+        // Clean pixels (no overlay): the report frame is evidence, and OCR
+        // boxes in graph.json line up with what the user sees.
+        let (_, _, jpeg) = encode_sized(&obs.captured.clean_pixels, obs.captured.width, obs.captured.height, 720, 55, 160 * 1024);
+        if !jpeg.is_empty() { let _ = std::fs::write(self.dir.join(rel), jpeg); }
+    }
+    fn capture(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config) -> Result<ScreenObs, String> {
+        let tree = capture_tree(m, settle, view_buffer);
+        let captured = capture_screenshot(m, settle, &tree, config)?;
+        // Exploration forces OCR in auto/on/required: canvas apps have an
+        // empty tree, and OCR words/boxes are their only edges.
+        let ocr = if config.ocr_mode == OcrMode::Off {
+            None
+        } else {
+            run_ocr_on_frame(config, &captured.clean_pixels, captured.width, captured.height, &mut self.ocr_warned)?.result().cloned()
+        };
+        let tree_fp = tree_fingerprint(&tree);
+        let ocr_token = ocr.as_ref().map(|o| o.hash.clone()).unwrap_or_else(|| "none".into());
+        let fingerprint = screen_fingerprint(&tree_fp.hash, &ocr_token, &captured.tiles.hash, frame_phash(&captured.signature));
+        let tree_labels: Vec<String> = tree.lines().filter_map(|line| {
+            let f: Vec<&str> = line.splitn(8, '\t').collect();
+            (f.len() == 8 && !f[7].trim().is_empty() && f[7].trim() != "[redacted]").then(|| f[7].trim().to_string())
+        }).collect();
+        let title = ai_explore::title_guess(&tree_labels, ocr.as_ref(), &self.graph.label);
+        eprintln!("AI explore capture: title={title:?} tree_empty={} ocr={} fingerprint={}",
+            tree.trim().is_empty(),
+            ocr.as_ref().map(|o| format!("ok:{}", &o.hash[..8.min(o.hash.len())])).unwrap_or_else(|| "off".into()),
+            &fingerprint[..12.min(fingerprint.len())]);
+        Ok(ScreenObs {
+            tree_empty: tree.trim().is_empty(),
+            tree_text: tree_fp.normalized_text.chars().take(600).collect(),
+            ocr_text: ocr.as_ref().map(|o| o.normalized.chars().take(600).collect()).unwrap_or_default(),
+            tree, ocr, fingerprint, title, captured,
+        })
+    }
+    /// Dedupe by exact fingerprint; returns (node id, is_new).
+    fn ensure_node(&mut self, obs: &ScreenObs, depth: usize, external: bool, controls: &Controls) -> (String, bool) {
+        if let Some(existing) = self.graph.node_by_fingerprint(&obs.fingerprint).map(|n| n.id.clone()) {
+            if let Some(node) = self.graph.node_mut(&existing) {
+                node.visit_count += 1;
+                if depth < node.depth { node.depth = depth; }
+            }
+            return (existing, false);
+        }
+        let id = self.graph.next_node_id();
+        let candidates = ai_explore::discover_edges(&obs.tree, obs.ocr.as_ref(), obs.captured.width, obs.captured.height, &self.settings);
+        let labels: Vec<String> = candidates.iter().map(|c| c.label.clone()).collect();
+        let screenshot = format!("nodes/{id}.jpg");
+        self.save_frame(obs, &screenshot);
+        let node = NodeRecord {
+            id: id.clone(),
+            fingerprint: obs.fingerprint.clone(),
+            template_key: ai_explore::template_key(&obs.title, &labels, obs.tree_empty),
+            title: obs.title.clone(),
+            package: self.graph.package.clone(),
+            activity: String::new(),
+            depth,
+            screenshot: screenshot.clone(),
+            tree_empty: obs.tree_empty,
+            tree_text: obs.tree_text.clone(),
+            ocr_text: obs.ocr_text.clone(),
+            first_seen_step: self.graph.actions,
+            visit_count: 1,
+            edges_discovered: false,
+            external,
+        };
+        self.memory.record_explore_node(&self.dir.to_string_lossy(), &node.id, &node.fingerprint, &node.template_key, &node.title, node.depth, &screenshot);
+        self.memory.record("screen", &format!("explore {} {} depth={} tree_empty={}", node.id, node.title, node.depth, node.tree_empty));
+        self.graph.nodes.push(node);
+        self.event(controls, "node", &format!("{id} {:?} depth={depth} tree_empty={} external={external}", obs.title, obs.tree_empty));
+        (id, true)
+    }
+    fn discover(&mut self, node_id: &str, obs: &ScreenObs, controls: &Controls) {
+        if self.graph.node(node_id).is_none_or(|n| n.edges_discovered || n.external) { return; }
+        let depth = self.graph.node(node_id).map(|n| n.depth).unwrap_or(0);
+        let candidates = ai_explore::discover_edges(&obs.tree, obs.ocr.as_ref(), obs.captured.width, obs.captured.height, &self.settings);
+        let mut added = 0usize;
+        for cand in candidates {
+            // Same screen rediscovered after resume: do not duplicate edges.
+            let duplicate = self.graph.edges.iter().any(|e| {
+                e.from == node_id
+                    && ai_ocr::normalize_text(&e.label) == ai_ocr::normalize_text(&cand.label)
+                    && e.selector.bounds.overlaps(&cand.selector.bounds)
+            });
+            if duplicate { continue; }
+            let (status, result) = if depth >= self.settings.max_depth {
+                (EdgeStatus::Blocked, format!("blocked: max_depth {} reached", self.settings.max_depth))
+            } else if cand.safety == Safety::NeedsInput {
+                (EdgeStatus::NeedsInput, "needs_input: form field, typing not done in MVP".into())
+            } else if !self.settings.allows(cand.safety) {
+                (EdgeStatus::Blocked, format!("blocked: {} edge in safe mode", cand.safety.as_str()))
+            } else {
+                (EdgeStatus::Unexplored, String::new())
+            };
+            let edge = EdgeRecord {
+                id: self.graph.next_edge_id(),
+                from: node_id.to_string(),
+                to: None,
+                label: cand.label,
+                source: cand.source,
+                action_json: cand.action_json,
+                selector: cand.selector,
+                safety: cand.safety,
+                status,
+                result,
+                before_frame: String::new(),
+                after_frame: String::new(),
+                attempts: 0,
+            };
+            self.memory.record_explore_edge(&self.dir.to_string_lossy(), &edge.id, &edge.from, "", &edge.label, &edge.source, edge.safety.as_str(), edge.status.as_str(), &edge.result, &edge.action_json);
+            if status != EdgeStatus::Unexplored {
+                eprintln!("AI explore edge {} {:?} {} ({})", edge.id, edge.label, edge.status.as_str(), edge.result);
+            }
+            self.graph.edges.push(edge);
+            added += 1;
+        }
+        if let Some(node) = self.graph.node_mut(node_id) { node.edges_discovered = true; }
+        let title = self.graph.node(node_id).map(|n| n.title.clone()).unwrap_or_default();
+        self.event(controls, "edges", &format!("{node_id} {title:?} discovered {added} edge(s)"));
+        self.persist();
+    }
+    fn refresh_selector(&mut self, edge_id: &str, obs: &ScreenObs) {
+        // Layout can shift between discovery and traversal; re-find the same
+        // label on the current screen and use its fresh centre.
+        let Some(edge) = self.graph.edge(edge_id).cloned() else { return };
+        if edge.source == "scroll" { return; }
+        let candidates = ai_explore::discover_edges(&obs.tree, obs.ocr.as_ref(), obs.captured.width, obs.captured.height, &self.settings);
+        let (ex, ey) = edge.selector.bounds.center();
+        let best = candidates.iter()
+            .filter(|c| ai_ocr::normalize_text(&c.label) == ai_ocr::normalize_text(&edge.label))
+            .min_by_key(|c| {
+                let (x, y) = c.selector.bounds.center();
+                ((x - ex).powi(2) + (y - ey).powi(2)) as i64
+            });
+        if let Some(cand) = best {
+            if let Some(e) = self.graph.edge_mut(edge_id) {
+                e.action_json = cand.action_json.clone();
+                e.selector = cand.selector.clone();
+            }
+        }
+    }
+    fn run_action(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), action_json: &str) -> Result<(), String> {
+        let action = parse_action(action_json)?;
+        execute(m, &action, settle)?;
+        settle(m, 400, false);
+        Ok(())
+    }
+    fn back(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), controls: &Controls, why: &str) {
+        self.event(controls, "recovery", &format!("back ({why})"));
+        let _ = execute(m, &Action::Key(4), settle);
+        settle(m, 400, false);
+    }
+    /// Navigate to a known node's screen: explored-edge route first, then
+    /// Android Back, then replay the recorded path from the root.
+    fn navigate(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config, target: &str, mut obs: Option<ScreenObs>, controls: &Controls) -> Result<Option<ScreenObs>, String> {
+        for _attempt in 0..3 {
+            let current = match obs.take() {
+                Some(o) => o,
+                None => self.capture(m, settle, view_buffer, config)?,
+            };
+            if let Some(node) = self.graph.node_by_fingerprint(&current.fingerprint).map(|n| n.id.clone()) {
+                self.graph.current_node = node.clone();
+                if node == target { return Ok(Some(current)); }
+                if let Some(route) = self.graph.route(&node, target) {
+                    let mut ok = true;
+                    let mut last = current;
+                    for edge_id in route {
+                        let Some(edge) = self.graph.edge(&edge_id).cloned() else { ok = false; break };
+                        self.event(controls, "navigate", &format!("{} {:?} -> {}", edge.id, edge.label, edge.to.as_deref().unwrap_or("?")));
+                        self.refresh_selector(&edge_id, &last);
+                        let action = self.graph.edge(&edge_id).map(|e| e.action_json.clone()).unwrap_or(edge.action_json);
+                        if self.run_action(m, settle, &action).is_err() { ok = false; break; }
+                        last = self.capture(m, settle, view_buffer, config)?;
+                        match self.graph.node_by_fingerprint(&last.fingerprint).map(|n| n.id.clone()) {
+                            Some(id) => {
+                                self.graph.current_node = id.clone();
+                                if id == target { return Ok(Some(last)); }
+                                if Some(&id) != edge.to.as_ref() { ok = false; break; }
+                            }
+                            None => { ok = false; break; }
+                        }
+                    }
+                    if ok { return Ok(Some(last)); }
+                    obs = Some(last);
+                    continue;
+                }
+            }
+            // Back toward the root, checking identity after each press.
+            let root = self.graph.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
+            let mut reached_root = false;
+            for _ in 0..8 {
+                self.back(m, settle, controls, &format!("return to {target}"));
+                let after = self.capture(m, settle, view_buffer, config)?;
+                match self.graph.node_by_fingerprint(&after.fingerprint).map(|n| n.id.clone()) {
+                    Some(id) if id == target => { self.graph.current_node = id; return Ok(Some(after)); }
+                    Some(id) if id == root => { self.graph.current_node = id; reached_root = true; obs = Some(after); break; }
+                    Some(id) => { self.graph.current_node = id; obs = Some(after); }
+                    None => { obs = Some(after); }
+                }
+            }
+            if reached_root {
+                if target == root { return Ok(obs); }
+                if let Some(path) = self.graph.path_from_root(target) {
+                    self.event(controls, "recovery", &format!("replaying {} recorded edge(s) from root to {target}", path.len()));
+                    let mut last = match obs.take() { Some(o) => o, None => self.capture(m, settle, view_buffer, config)? };
+                    let mut ok = true;
+                    for edge_id in path {
+                        let Some(edge) = self.graph.edge(&edge_id).cloned() else { ok = false; break };
+                        self.refresh_selector(&edge_id, &last);
+                        let action = self.graph.edge(&edge_id).map(|e| e.action_json.clone()).unwrap_or(edge.action_json.clone());
+                        if self.run_action(m, settle, &action).is_err() { ok = false; break; }
+                        last = self.capture(m, settle, view_buffer, config)?;
+                        match self.graph.node_by_fingerprint(&last.fingerprint).map(|n| n.id.clone()) {
+                            Some(id) => {
+                                self.graph.current_node = id.clone();
+                                if id == target { return Ok(Some(last)); }
+                                if Some(&id) != edge.to.as_ref() { ok = false; break; }
+                            }
+                            None => { ok = false; break; }
+                        }
+                    }
+                    if ok { return Ok(Some(last)); }
+                    obs = Some(last);
+                    continue;
+                }
+            }
+            // Last resort: relaunch the package; the re-exec resumes the
+            // graph and the frontier edge is retried from the root screen.
+            if !self.graph.package.is_empty() && self.graph.package.contains('.') {
+                self.event(controls, "recovery", &format!("relaunching {} to recover", self.graph.package));
+                self.graph.pending_edge = "__recover__".into();
+                self.persist();
+                m.tell("Ltinydroid/Look;", "app(Ljava/lang/String;)V", &self.graph.package.clone());
+                settle(m, 1500, false);
+                self.graph.pending_edge.clear();
+                obs = None;
+                continue;
+            }
+            break;
+        }
+        Ok(None)
+    }
+    /// Classify the destination of the pending edge and record the result.
+    fn complete_pending(&mut self, obs: &ScreenObs, config: &Config, controls: &Controls) {
+        let edge_id = self.graph.pending_edge.clone();
+        if edge_id.is_empty() || edge_id.starts_with("__") { return; }
+        let Some(edge) = self.graph.edge(&edge_id).cloned() else { self.graph.pending_edge.clear(); return };
+        let source = self.graph.node(&edge.from).cloned();
+        let source_depth = source.as_ref().map(|n| n.depth).unwrap_or(0);
+        let after_rel = format!("edges/{edge_id}-after.jpg");
+        self.save_frame(obs, &after_rel);
+        let text = obs.all_text();
+        let signal = config.run_signal.as_ref().map(|s| s.lock().unwrap().clone());
+        let crash = signal.as_ref().and_then(|s| s.crash.clone());
+        let seen = signal.and_then(|s| s.foreground_package_seen).unwrap_or_default();
+        let package = self.graph.package.clone();
+        let external_seen = !seen.is_empty() && !package.is_empty()
+            && !seen.contains(&package)
+            && !seen.contains(package.rsplit('.').next().unwrap_or(&package));
+        let launcher = ai_ocr::normalize_text(&text).contains("open apk");
+        let same = source.as_ref().is_some_and(|n| n.fingerprint == obs.fingerprint);
+        let (status, result, to_node) = if crash.is_some() || ai_explore::crash_like(&text) {
+            let (id, _) = self.ensure_node(obs, source_depth + 1, false, controls);
+            if let Some(node) = self.graph.node_mut(&id) { node.edges_discovered = true; }
+            self.memory.record("bug", &format!("explore crash after {:?} on {}: {}", edge.label, edge.from, crash.clone().unwrap_or_else(|| obs.title.clone())));
+            (EdgeStatus::Crash, format!("crash: {}", crash.unwrap_or_else(|| obs.title.clone())), Some(id))
+        } else if external_seen || launcher {
+            let (id, _) = self.ensure_node(obs, source_depth + 1, true, controls);
+            if let Some(node) = self.graph.node_mut(&id) { node.edges_discovered = true; }
+            (EdgeStatus::External, format!("external: left the app ({})", if seen.is_empty() { obs.title.clone() } else { seen.clone() }), Some(id))
+        } else if same {
+            (EdgeStatus::NoOp, "no_op: screen unchanged".into(), Some(edge.from.clone()))
+        } else if self.graph.node_by_fingerprint(&obs.fingerprint).is_none()
+            && self.graph.nodes.len() >= self.settings.max_nodes {
+            (EdgeStatus::Explored, "node_limit_reached: destination not recorded".into(), None)
+        } else {
+            let known = self.graph.node_by_fingerprint(&obs.fingerprint).is_some();
+            let (id, _) = self.ensure_node(obs, source_depth + 1, false, controls);
+            let dest_template = self.graph.node(&id).map(|n| n.template_key.clone()).unwrap_or_default();
+            let kind = if ai_explore::keyboard_like(&obs.ocr_text) {
+                "keyboard"
+            } else if ai_explore::dialog_like(&text) {
+                "dialog_or_overlay"
+            } else if source.as_ref().is_some_and(|n| n.template_key == dest_template) {
+                "same_screen_state_change"
+            } else if known {
+                "known_screen"
+            } else {
+                "new_screen"
+            };
+            (EdgeStatus::Explored, format!("{kind}: {}", obs.title), Some(id))
+        };
+        if let Some(e) = self.graph.edge_mut(&edge_id) {
+            e.status = status;
+            e.result = result.clone();
+            e.to = to_node.clone();
+            e.after_frame = after_rel;
+        }
+        self.graph.pending_edge.clear();
+        self.graph.current_node = to_node.clone().unwrap_or_default();
+        if status == EdgeStatus::Explored {
+            self.graph.replay.push(format!(
+                "{{\"edge\":{},\"label\":{},\"from\":{},\"to\":{},\"action\":{}}}",
+                ai_http::json_string(&edge_id), ai_http::json_string(&edge.label),
+                ai_http::json_string(&edge.from), ai_http::json_string(to_node.as_deref().unwrap_or("")),
+                edge.action_json,
+            ));
+        }
+        self.memory.record_explore_edge(&self.dir.to_string_lossy(), &edge_id, &edge.from, to_node.as_deref().unwrap_or(""), &edge.label, &edge.source, edge.safety.as_str(), status.as_str(), &result, &edge.action_json);
+        self.memory.record("transition", &format!("explore {} {:?} {} -> {} ({})", edge.from, edge.label, status.as_str(), to_node.as_deref().unwrap_or("-"), result));
+        self.event(controls, "edge", &format!("{edge_id} {:?} {} -> {} ({result})", edge.label, edge.from, to_node.as_deref().unwrap_or("-")));
+        self.persist();
+    }
+}
+
+/// Deterministic exploration entry point. Label is the app name shown to
+/// the user (or a package name); --ai-package / config package launches it,
+/// otherwise exploration starts on the current screen, tapping the app's
+/// launcher icon first when the label matches one exactly.
+pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: Rc<RefCell<String>>) -> Result<String, String> {
+    let label = if label.trim().is_empty() { "app" } else { label.trim() };
+    let controls = config.controls.clone();
+    let settings = config.explore.clone().clamped();
+    let package_like = !label.contains(' ') && label.contains('.');
+    let package = config.package.clone().filter(|p| !p.trim().is_empty())
+        .or_else(|| package_like.then(|| label.to_string())).unwrap_or_default();
+
+    // Resume after the app-launch re-exec: same run folder, same graph.
+    let resumed = if config.resume {
+        std::env::var("TINYDROID_EXPLORE_STATE").ok().filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::read_to_string(&p).ok())
+            .and_then(|text| ai_explore::decode_state(&text))
+    } else { None };
+    let (graph, dir) = match resumed {
+        Some((graph, dir)) if !dir.is_empty() => {
+            eprintln!("AI explore resume: {} node(s), {} edge(s), {} action(s) from {dir}", graph.nodes.len(), graph.edges.len(), graph.actions);
+            (graph, std::path::PathBuf::from(dir))
+        }
+        _ => {
+            let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            let dir = std::path::PathBuf::from(&settings.output_dir)
+                .join(format!("explore-{millis}-{}", ai_explore::slug(label)));
+            let graph = Graph {
+                label: label.to_string(),
+                package: package.clone(),
+                started_ms: millis,
+                ..Default::default()
+            };
+            (graph, dir)
+        }
+    };
+    let mut ex = Explorer {
+        graph,
+        dir: dir.clone(),
+        settings: settings.clone(),
+        memory: Memory::load(config.memory.clone()),
+        ocr_warned: false,
+        started: Instant::now(),
+    };
+    std::env::set_var("TINYDROID_EXPLORE_STATE", dir.join("state.txt"));
+    ex.persist();
+    ex.event(&controls, "start", &format!(
+        "exploring {:?} package={:?} max_depth={} max_nodes={} max_actions={} safe_mode={} output={}",
+        label, ex.graph.package, settings.max_depth, settings.max_nodes,
+        settings.max_actions, settings.safe_mode, dir.display()));
+    ex.persist();
+
+    let mut obs: Option<ScreenObs> = None;
+    if ex.graph.nodes.is_empty() {
+        // Root screen: launch the package, tap the launcher icon, or take
+        // the current screen as node 0.
+        if !package.is_empty() {
+            ex.graph.pending_edge = "__launch__".into();
+            ex.persist();
+            eprintln!("AI explore: launching package {package}");
+            m.tell("Ltinydroid/Look;", "app(Ljava/lang/String;)V", &package);
+            settle(m, 1500, false);
+            ex.graph.pending_edge.clear();
+        }
+        let mut root = ex.capture(m, settle, &view_buffer, config)?;
+        if package.is_empty() {
+            let candidates = ai_explore::discover_edges(&root.tree, root.ocr.as_ref(), root.captured.width, root.captured.height, &settings);
+            let wanted = ai_ocr::normalize_text(label);
+            if let Some(icon) = candidates.iter().find(|c| {
+                ai_ocr::normalize_text(&c.label) == wanted
+                    && ai_ocr::normalize_text(&root.title) != wanted
+            }) {
+                ex.event(&controls, "launch", &format!("tapping launcher icon {:?}", icon.label));
+                ex.graph.pending_edge = "__launch__".into();
+                ex.persist();
+                ex.run_action(m, settle, &icon.action_json.clone())?;
+                ex.graph.pending_edge.clear();
+                root = ex.capture(m, settle, &view_buffer, config)?;
+            }
+        }
+        if ex.graph.package.is_empty() {
+            if let Some(seen) = config.run_signal.as_ref().and_then(|s| s.lock().unwrap().foreground_package_seen.clone()) {
+                ex.graph.package = seen;
+            }
+        }
+        let (root_id, _) = ex.ensure_node(&root, 0, false, &controls);
+        ex.graph.current_node = root_id.clone();
+        ex.discover(&root_id, &root, &controls);
+        obs = Some(root);
+        ex.persist();
+    } else if !ex.graph.pending_edge.is_empty() && !ex.graph.pending_edge.starts_with("__") {
+        // The re-exec happened mid-traversal (external app / relaunch):
+        // this screen is the pending edge's destination.
+        let after = ex.capture(m, settle, &view_buffer, config)?;
+        ex.complete_pending(&after, config, &controls);
+        obs = Some(after);
+    } else {
+        ex.graph.pending_edge.clear();
+        let current = ex.capture(m, settle, &view_buffer, config)?;
+        if let Some(id) = ex.graph.node_by_fingerprint(&current.fingerprint).map(|n| n.id.clone()) {
+            ex.graph.current_node = id;
+        }
+        obs = Some(current);
+    }
+
+    let deadline = ex.started + Duration::from_secs(settings.timeout_secs);
+    loop {
+        if controls.stop.load(Ordering::Relaxed) {
+            ex.event(&controls, "stop", "stopped from panel");
+            break;
+        }
+        while controls.pause.load(Ordering::Relaxed) && !controls.stop.load(Ordering::Relaxed) {
+            settle(m, 250, false);
+        }
+        if Instant::now() >= deadline {
+            ex.event(&controls, "timeout", &format!("timeout {}s reached", settings.timeout_secs));
+            break;
+        }
+        if ex.graph.actions >= settings.max_actions {
+            ex.event(&controls, "cap", &format!("max_actions {} reached", settings.max_actions));
+            break;
+        }
+        // Discover edges on the current screen before choosing the next one
+        // (DFS: the newest screen's buttons go first).
+        let current_id = ex.graph.current_node.clone();
+        if !current_id.is_empty() && ex.graph.node(&current_id).is_some_and(|n| !n.edges_discovered && !n.external) {
+            let current = match obs.take() {
+                Some(o) if ex.graph.node(&current_id).is_some_and(|n| n.fingerprint == o.fingerprint) => o,
+                _ => ex.capture(m, settle, &view_buffer, config)?,
+            };
+            ex.discover(&current_id, &current, &controls);
+            obs = Some(current);
+        }
+        let Some(edge_id) = ex.graph.next_edge(&settings) else { break };
+        let edge = ex.graph.edge(&edge_id).cloned().unwrap();
+        // Get back to the edge's source screen first.
+        let at_source = ex.graph.current_node == edge.from
+            && obs.as_ref().is_some_and(|o| ex.graph.node(&edge.from).is_some_and(|n| n.fingerprint == o.fingerprint));
+        if !at_source {
+            match ex.navigate(m, settle, &view_buffer, config, &edge.from, obs.take(), &controls)? {
+                Some(o) => obs = Some(o),
+                None => {
+                    if let Some(e) = ex.graph.edge_mut(&edge_id) {
+                        e.status = EdgeStatus::Blocked;
+                        e.result = "blocked: recovery_failed, could not return to source screen".into();
+                    }
+                    ex.event(&controls, "recovery", &format!("could not return to {} for {edge_id} {:?}; edge blocked", edge.from, edge.label));
+                    ex.persist();
+                    continue;
+                }
+            }
+        }
+        let before = match obs.take() {
+            Some(o) => o,
+            None => ex.capture(m, settle, &view_buffer, config)?,
+        };
+        ex.refresh_selector(&edge_id, &before);
+        let edge = ex.graph.edge(&edge_id).cloned().unwrap();
+        let before_rel = format!("edges/{edge_id}-before.jpg");
+        ex.save_frame(&before, &before_rel);
+        if let Some(e) = ex.graph.edge_mut(&edge_id) {
+            e.status = EdgeStatus::Traversing;
+            e.attempts += 1;
+            e.before_frame = before_rel;
+        }
+        ex.graph.pending_edge = edge_id.clone();
+        ex.graph.actions += 1;
+        ex.event(&controls, "traverse", &format!(
+            "{edge_id} {:?} ({}/{}) from {} action {}",
+            edge.label, edge.source, edge.safety.as_str(), edge.from, edge.action_json));
+        ex.persist();
+        ex.run_action(m, settle, &edge.action_json)?;
+        let after = ex.capture(m, settle, &view_buffer, config)?;
+        ex.complete_pending(&after, config, &controls);
+        obs = Some(after);
+    }
+
+    ex.graph.finished = true;
+    let cov = ex.graph.coverage();
+    ex.graph.summary = format!(
+        "explored {:?}: {} | report {}/report.html graph {}/graph.json",
+        label, cov.summary(), dir.display(), dir.display());
+    let summary = ex.graph.summary.clone();
+    ex.event(&controls, "done", &summary);
+    ex.persist();
+    ex.memory.record("run", &format!("explore {summary}"));
+    push_event(&controls, "graph", &ex.memory.graph_summary());
+    push_event(&controls, "report", &summary);
+    set_status(&controls, &summary);
+    eprintln!("AI explore done: {summary}");
+    Ok(summary)
+}
+
 
 fn replay_line(action: &Action) -> String {
     match action {

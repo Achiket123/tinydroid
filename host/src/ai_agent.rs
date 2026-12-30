@@ -138,6 +138,8 @@ CREATE TABLE IF NOT EXISTS memory_entries(id INTEGER PRIMARY KEY, kind TEXT NOT 
 CREATE INDEX IF NOT EXISTS memory_entries_vec ON memory_entries(libsql_vector_idx(embedding, 'metric=cosine'));
 CREATE TABLE IF NOT EXISTS proven_paths(id INTEGER PRIMARY KEY, goal_hash TEXT NOT NULL, task TEXT NOT NULL, screen_hash TEXT NOT NULL, action_json TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT (unixepoch()), UNIQUE(goal_hash, task, screen_hash, action_json));
 CREATE INDEX IF NOT EXISTS proven_lookup ON proven_paths(goal_hash, task, screen_hash);
+CREATE TABLE IF NOT EXISTS explore_nodes(run_id TEXT NOT NULL, node_id TEXT NOT NULL, fingerprint TEXT NOT NULL, template_key TEXT, title TEXT, depth INTEGER, screenshot TEXT, PRIMARY KEY(run_id, node_id));
+CREATE TABLE IF NOT EXISTS explore_edges(run_id TEXT NOT NULL, edge_id TEXT NOT NULL, from_node TEXT, to_node TEXT, label TEXT, source TEXT, safety TEXT, status TEXT, result TEXT, action_json TEXT, PRIMARY KEY(run_id, edge_id));
 ";
 
 pub struct Memory {
@@ -269,6 +271,17 @@ impl Memory {
         let (id, action) = found?;
         self.exec("UPDATE proven_paths SET hits=hits+1 WHERE id=?1", libsql::params![id]);
         Some(action)
+    }
+    /// Exploration graph rows (additive tables; existing memory.db untouched
+    /// apart from CREATE TABLE IF NOT EXISTS). run_id is the run folder.
+    pub fn record_explore_node(&mut self, run_id: &str, node_id: &str, fingerprint: &str, template_key: &str, title: &str, depth: usize, screenshot: &str) {
+        self.exec("INSERT OR REPLACE INTO explore_nodes(run_id,node_id,fingerprint,template_key,title,depth,screenshot) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            libsql::params![run_id.to_string(), node_id.to_string(), fingerprint.to_string(), template_key.to_string(), title.to_string(), depth as i64, screenshot.to_string()]);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_explore_edge(&mut self, run_id: &str, edge_id: &str, from_node: &str, to_node: &str, label: &str, source: &str, safety: &str, status: &str, result: &str, action_json: &str) {
+        self.exec("INSERT OR REPLACE INTO explore_edges(run_id,edge_id,from_node,to_node,label,source,safety,status,result,action_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            libsql::params![run_id.to_string(), edge_id.to_string(), from_node.to_string(), to_node.to_string(), label.to_string(), source.to_string(), safety.to_string(), status.to_string(), result.to_string(), action_json.to_string()]);
     }
     pub fn graph_summary(&self) -> String {
         if self.conn.is_none() { return format!("memory: {} entries (in-memory/JSONL)", self.entries.len()); }

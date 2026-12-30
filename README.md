@@ -54,6 +54,30 @@ Each AI step saves an annotated JPEG under `ai-screenshots/run-<timestamp>-<pid>
 
 The frame watcher is text-aware and framework-agnostic: view-tree/accessibility text plus 16x32 tile hashes decide whether a stable keyframe contains an important small change, so one changed digit is not treated as unchanged merely because the global image diff is tiny. An optional OCR fallback (`--ai-ocr auto|on|off|required`, default `auto`) runs an external tesseract-compatible executable on the stable keyframe when tree text is sparse or a local tile change could be text. If `tesseract` is not on PATH, auto/on modes log that once and continue with tree/tile/vision; install tesseract or set `ocr.command` in `config.yaml` to enable OCR text and boxes.
 
+### Graph exploration (no LLM)
+
+Start from one screen, mark every button as an edge, traverse the reachable
+pages, and record every action:
+
+    .\tinydroid.exe --serve 8080 --net --ai-package com.example.contacts_manager explore "Contacts manager"
+
+Screen = node, button = edge. Edges are discovered deterministically from
+the generic view/accessibility tree plus OCR words/boxes on the stable
+watcher keyframe (OCR is forced in `auto`/`on`/`required` mode, so canvas
+apps with an empty tree still get edges; no framework-specific code).
+Traversal is depth-first over the frontier with Back/replay recovery, and
+survives the app-launch process restart. Safe mode is on by default:
+destructive (delete/logout/pay), caution (save/submit/send), external and
+needs-input (form fields) edges are recorded as blocked/needs-input, not
+tapped. No LLM key is needed.
+
+Each run writes `runs/explore-<timestamp>-<app>/` with `graph.json`,
+`manifest.json`, `events.jsonl`, `replay.jsonl`, `report.html`, node
+screenshots under `nodes/` and before/after frames under `edges/`. Limits
+and safety live in the `explore:` section of `config.yaml` or the
+`--explore-*` flags (defaults: depth 4, nodes 50, actions 200, timeout
+600s). The serve panel shows live node/edge/coverage lines.
+
 ## How it fits into 50 MB
 
 Emulators run a whole phone: a kernel, its drivers, some hundred processes. Tinydroid leaves the phone away and keeps what apps see of it.
