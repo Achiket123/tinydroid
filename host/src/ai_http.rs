@@ -220,13 +220,39 @@ pub fn validate_endpoint(
     Ok(())
 }
 
+/// Server-stated wait for a 429: `Retry-After` header (seconds) or Groq's
+/// "Please try again in 31.3s" / "in 1m2.5s" in the error body.
+fn rate_limit_wait(header: Option<&str>, body: &str) -> Option<Duration> {
+    if let Some(secs) = header.and_then(|h| h.trim().parse::<f64>().ok()) {
+        if secs.is_finite() && secs >= 0. { return Some(Duration::from_secs_f64(secs)); }
+    }
+    let rest = body.split("try again in ").nth(1)?;
+    let token: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == 'm' || *c == 's').collect();
+    if let Some((mins, secs)) = token.split_once('m') {
+        let m: f64 = mins.parse().ok()?;
+        let sec: f64 = secs.trim_end_matches(['s', '.']).parse().unwrap_or(0.);
+        return Some(Duration::from_secs_f64(m * 60. + sec));
+    }
+    token.trim_end_matches(['s', '.']).parse::<f64>().ok().map(Duration::from_secs_f64)
+}
+
 fn retry_delay(status: u16, attempt: usize) -> Option<Duration> {
+    retry_delay_with_wait(status, attempt, None)
+}
+
+fn retry_delay_with_wait(status: u16, attempt: usize, server_wait: Option<Duration>) -> Option<Duration> {
+    if status == 429 {
+        // Respect the provider window (e.g. Groq 7000 TPM): wait at least
+        // as long as the server asks, and allow enough attempts to span it.
+        if attempt >= 5 { return None; }
+        let backoff = Duration::from_secs(5 * (attempt as u64 + 1));
+        let wait = server_wait.map(|w| w + Duration::from_secs(1)).unwrap_or(backoff);
+        return Some(wait.max(backoff).min(Duration::from_secs(70)));
+    }
     if attempt >= 2 {
         return None;
     }
-    if status == 429 {
-        Some(Duration::from_secs(5 * (attempt as u64 + 1)))
-    } else if status >= 500 {
+    if status >= 500 {
         Some(Duration::from_secs(1 << attempt))
     } else {
         None
@@ -271,7 +297,7 @@ pub fn build_request_body(model: &str, messages: &[Message]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"model\":{},\"messages\":[{msgs}],\"temperature\":0.1,\"stream\":false}}",
+        "{{\"model\":{},\"messages\":[{msgs}],\"temperature\":0.1,\"max_tokens\":256,\"stream\":false}}",
         json_string(model)
     )
 }
@@ -312,8 +338,8 @@ pub fn chat(
         request = request.set("Authorization", &format!("Bearer {key}"));
     }
     let started = std::time::Instant::now();
-    for attempt in 0..3 {
-        eprintln!("AI LLM attempt {}/3 elapsed={}s", attempt + 1, started.elapsed().as_secs());
+    for attempt in 0..6 {
+        eprintln!("AI LLM attempt {} elapsed={}s", attempt + 1, started.elapsed().as_secs());
         match request.clone().send_string(&body) {
             Ok(response) => {
                 let status = response.status();
@@ -324,12 +350,14 @@ pub fn chat(
                 return extract_content(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet(&text)));
             }
             Err(ureq::Error::Status(status, response)) => {
+                let retry_after = response.header("Retry-After").map(|h| h.to_string());
                 let mut text = String::new();
                 let _ = response.into_reader().take(8192).read_to_string(&mut text);
                 let snippet = error_snippet(&text);
                 eprintln!("AI LLM HTTP error: status={status} attempt={} elapsed={}s detail={snippet}", attempt + 1, started.elapsed().as_secs());
-                if let Some(delay) = retry_delay(status, attempt) {
-                    eprintln!("AI LLM retrying in {}s", delay.as_secs());
+                let server_wait = if status == 429 { rate_limit_wait(retry_after.as_deref(), &text) } else { None };
+                if let Some(delay) = retry_delay_with_wait(status, attempt, server_wait) {
+                    eprintln!("AI LLM retrying in {:.1}s{}", delay.as_secs_f64(), if server_wait.is_some() { " (server rate-limit wait)" } else { "" });
                     std::thread::sleep(delay);
                     continue;
                 }
@@ -418,7 +446,14 @@ mod tests {
     fn retries_rate_limits_with_backoff() {
         assert_eq!(retry_delay(429, 0), Some(Duration::from_secs(5)));
         assert_eq!(retry_delay(429, 1), Some(Duration::from_secs(10)));
-        assert_eq!(retry_delay(429, 2), None);
+        assert_eq!(retry_delay(429, 5), None);
+        // Server wait wins over backoff (Groq: "try again in 31.302857142s").
+        let wait = rate_limit_wait(None, "Rate limit reached ... Please try again in 31.302857142s. Need more");
+        assert!(wait.unwrap() > Duration::from_secs(31));
+        let delay = retry_delay_with_wait(429, 0, wait).unwrap();
+        assert!(delay > Duration::from_secs(32) && delay <= Duration::from_secs(70));
+        assert_eq!(rate_limit_wait(Some("12"), ""), Some(Duration::from_secs(12)));
+        assert!(rate_limit_wait(None, "try again in 1m2.5s").unwrap() > Duration::from_secs(62));
         assert_eq!(retry_delay(503, 1), Some(Duration::from_secs(2))); assert_eq!(retry_delay(503, 2), None);
         assert_eq!(retry_delay(400, 0), None);
         assert_eq!(transport_retry_delay(0), Some(Duration::from_secs(1)));

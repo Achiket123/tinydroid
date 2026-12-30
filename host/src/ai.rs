@@ -304,14 +304,82 @@ fn capture_tree(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool
     std::mem::take(&mut *view_buffer.borrow_mut())
 }
 
+/// Vision screenshots are downscaled before sending: Groq's free tier allows
+/// only ~7000 input tokens/minute and a full-size screenshot costs ~3800.
+/// Cap the long edge, encode at low quality, and keep shrinking until the
+/// JPEG fits the byte budget (base64 inflates it by a third on the wire).
+const SCREENSHOT_MAX_DIM: usize = 720;
+const SCREENSHOT_MAX_BYTES: usize = 24 * 1024;
+
+fn scaled_dimensions(w: usize, h: usize, max_dim: usize) -> (usize, usize) {
+    let longest = w.max(h);
+    if longest <= max_dim || longest == 0 { return (w.max(1), h.max(1)); }
+    let scale = max_dim as f64 / longest as f64;
+    (((w as f64 * scale).round() as usize).max(1), ((h as f64 * scale).round() as usize).max(1))
+}
+
+/// Box-average downscale (keeps text legible better than nearest-neighbour).
+/// Pixels are 0xAABBGGRR.
+fn downscale(pixels: &[u32], w: usize, h: usize, sw: usize, sh: usize) -> Vec<u32> {
+    if sw == w && sh == h { return pixels.to_vec(); }
+    let mut out = vec![0u32; sw * sh];
+    for y in 0..sh {
+        let y0 = y * h / sh;
+        let y1 = (((y + 1) * h / sh).max(y0 + 1)).min(h);
+        for x in 0..sw {
+            let x0 = x * w / sw;
+            let x1 = (((x + 1) * w / sw).max(x0 + 1)).min(w);
+            let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let px = pixels.get(sy * w + sx).copied().unwrap_or(0);
+                    r += (px & 0xff) as u64;
+                    g += ((px >> 8) & 0xff) as u64;
+                    b += ((px >> 16) & 0xff) as u64;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            out[y * sw + x] = 0xff00_0000 | (((b / n) as u32) << 16) | (((g / n) as u32) << 8) | ((r / n) as u32);
+        }
+    }
+    out
+}
+
+fn encode_compressed(pixels: &[u32], w: usize, h: usize) -> (usize, usize, Vec<u8>) {
+    let mut max_dim = SCREENSHOT_MAX_DIM;
+    let mut quality = 45i32;
+    loop {
+        let (sw, sh) = scaled_dimensions(w, h, max_dim);
+        let small = downscale(pixels, w, h, sw, sh);
+        let jpeg = tinydroid_core::gfx::jpeg::encode(sw, sh, quality, &|x, y| small.get(y * sw + x).copied().unwrap_or(0));
+        if jpeg.len() <= SCREENSHOT_MAX_BYTES || max_dim <= 320 {
+            return (sw, sh, jpeg);
+        }
+        max_dim = (max_dim * 3 / 4).max(320);
+        quality = quality.saturating_sub(8).max(28);
+    }
+}
+
+/// Keep only the system prompt, goal, and the last few turns so request
+/// tokens stay flat instead of growing with every step. Images are stripped
+/// from history separately; only the current screenshot is ever sent.
+fn prune_history(history: &mut Vec<ai_http::Message>) {
+    const KEEP_RECENT: usize = 6;
+    if history.len() > 2 + KEEP_RECENT {
+        history.drain(2..history.len() - KEEP_RECENT);
+    }
+}
+
 fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), tree: &str) -> Option<(usize, usize, Vec<u8>)> {
     settle(m, 100, false);
     let end = Instant::now() + Duration::from_secs(2);
     let mut pixels = loop { if let Some(p) = m.grab() { break p; } if Instant::now() >= end { return None; } settle(m, 10, false); };
     let (w, h) = m.size();
     overlay_clickables(w as usize, h as usize, &mut pixels, tree);
-    let jpeg = tinydroid_core::gfx::jpeg::encode(w as usize, h as usize, 70, &|x, y| pixels.get(y * w as usize + x).copied().unwrap_or(0));
-    (!jpeg.is_empty()).then_some((w as usize, h as usize, jpeg))
+    let (sw, sh, jpeg) = encode_compressed(&pixels, w as usize, h as usize);
+    eprintln!("AI screenshot: {w}x{h} -> {sw}x{sh} jpeg_bytes={}", jpeg.len());
+    (!jpeg.is_empty()).then_some((sw, sh, jpeg))
 }
 
 fn json_escape(s: &str) -> String { ai_http::json_string(s) }
@@ -410,10 +478,12 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         let targets = view_targets(&tree);
         set_status(&controls, &format!("step {step}/{} task {}/{}: {} tree_empty={}", config.max_steps, task_idx + 1, tasks.len(), tasks[task_idx].title, tree.is_empty()));
         for msg in history.iter_mut() { msg.strip_images(); }
+        prune_history(&mut history);
         match capture_screenshot(m, settle, &tree) {
-            Some((_sw, _sh, jpeg)) => {
+            Some((sw, sh, jpeg)) => {
                 let path = screenshot_run_dir.join(format!("step-{step:03}.jpg"));
                 std::fs::write(&path, &jpeg).map_err(|e| format!("cannot save AI screenshot {}: {e}", path.display()))?;
+                let screen = format!("{screen}\nScreenshot is {sw}x{sh} (downscaled); coordinates in your reply must still be in the original {width}x{height} screen pixels.");
                 if config.vision { history.push(ai_http::Message::with_image("user", screen, ai_http::b64(&jpeg))) } else { history.push(ai_http::Message::text("user", screen)); }
             }
             None => { if config.vision { return Err(format!("AI step {step}: view tree is unavailable and screenshot capture failed")) } eprintln!("AI step {step}: screenshot capture failed; sending view tree only"); history.push(ai_http::Message::text("user", screen)); }
@@ -592,6 +662,32 @@ mod tests {
         assert_ne!(pixels[12 * 40 + 2], 0xff00_0000);
         assert_eq!(pixels[2 * 40 + 15], 0xff00_0000);
         assert_eq!(pixels[2 * 40 + 28], 0xff00_0000);
+    }
+
+    #[test]
+    fn screenshot_is_downscaled_and_compressed() {
+        assert_eq!(scaled_dimensions(1080, 2400, 720), (324, 720));
+        assert_eq!(scaled_dimensions(400, 300, 720), (400, 300));
+        // Noisy full-size frame: must shrink under the byte budget.
+        let (w, h) = (1080usize, 2400usize);
+        let pixels: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | ((i * 2654435761usize >> 8) as u32 & 0xff_ffff)).collect();
+        let (sw, sh, jpeg) = encode_compressed(&pixels, w, h);
+        assert!(sw.max(sh) <= SCREENSHOT_MAX_DIM);
+        assert!(jpeg.len() <= SCREENSHOT_MAX_BYTES || sw.max(sh) <= 320, "jpeg {} bytes at {sw}x{sh}", jpeg.len());
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+    }
+
+    #[test]
+    fn history_is_pruned_and_images_stripped() {
+        let mut history = vec![ai_http::Message::text("system", "s"), ai_http::Message::text("user", "goal")];
+        for i in 0..20 {
+            history.push(ai_http::Message::with_image("user", format!("screen {i}"), "AAAA".into()));
+            history.push(ai_http::Message::text("assistant", "{}"));
+        }
+        for msg in history.iter_mut() { msg.strip_images(); }
+        prune_history(&mut history);
+        assert_eq!(history.len(), 8);
+        assert!(!history.iter().any(|m| m.has_image()));
     }
 
     #[test]
