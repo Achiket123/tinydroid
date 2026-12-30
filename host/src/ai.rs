@@ -1309,6 +1309,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         settle(m, 800, false);
         let mut tells = 0u32;
         let mut last_tell: Option<Instant> = None;
+        let mut last_log = 0u64;
         loop {
             let sig = signal(config);
             if ai_explore::foreground_is_target(&sig.foreground(), package)
@@ -1325,8 +1326,9 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 eprintln!("AI launch: launching package {package} tell {tells} {}", sig.diagnostics());
                 m.tell("Ltinydroid/Look;", "app(Ljava/lang/String;)V", package);
             }
-            if started.elapsed().as_secs() % 2 == 0 {
-                eprintln!("AI launch: waiting foreground {package} {}s/{timeout}s {}", started.elapsed().as_secs(), signal(config).diagnostics());
+            if started.elapsed().as_secs() >= last_log + 2 {
+                last_log = started.elapsed().as_secs();
+                eprintln!("AI launch: waiting foreground {package} {last_log}s/{timeout}s {}", signal(config).diagnostics());
             }
             settle(m, 500, false);
         }
