@@ -20,6 +20,11 @@ pub struct FileConfig {
     pub llm_timeout_secs: Option<u64>,
     /// Maximum LLM attempts inside llm_timeout_secs.
     pub llm_retries: Option<usize>,
+    /// Output token cap per LLM reply (reasoning models need headroom).
+    pub llm_max_tokens: Option<usize>,
+    /// Optional reasoning_effort sent to the provider (minimal/low/medium/high).
+    /// Unset = field omitted, so providers that reject it keep working.
+    pub reasoning_effort: Option<String>,
     pub max_steps: Option<usize>,
     pub settle_secs: Option<u64>,
     /// Minimum seconds between LLM requests (rate-limit pacing).
@@ -135,6 +140,15 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
             "timeout" | "timeout_secs" | "ai_timeout" => u(&mut c.timeout_secs)?,
             "llm_timeout" | "llm_timeout_secs" | "ai_llm_timeout" | "ai_llm_timeout_secs" | "step_timeout_secs" => u(&mut c.llm_timeout_secs)?,
             "llm_retries" | "llm_max_attempts" | "ai_llm_retries" | "ai_llm_max_attempts" => z(&mut c.llm_retries)?,
+            "llm_max_tokens" | "max_tokens" | "ai_llm_max_tokens" | "ai_max_tokens" => z(&mut c.llm_max_tokens)?,
+            "reasoning_effort" | "ai_reasoning_effort" => {
+                let effort = unquote(value).to_ascii_lowercase();
+                c.reasoning_effort = Some(match effort.as_str() {
+                    "minimal" | "low" | "medium" | "high" => effort,
+                    "none" | "off" | "" => String::new(),
+                    _ => return Err(bad("minimal, low, medium, high or none")),
+                });
+            }
             "max_steps" | "ai_max_steps" => z(&mut c.max_steps)?,
             "settle" | "settle_secs" | "ai_settle_secs" => u(&mut c.settle_secs)?,
             "min_interval_secs" | "pacing_secs" | "pacing" | "rate_limit_secs" | "ai_min_interval_secs" => u(&mut c.min_interval_secs)?,
@@ -263,9 +277,13 @@ mod tests {
         assert_eq!(x.explore_fresh, Some(false));
         assert_eq!(x.explore_recheck, Some(true));
         assert_eq!(parse("launch_timeout_secs: 40\n").unwrap().launch_timeout_secs, Some(40));
-        let l = parse("llm_timeout_secs: 45\nllm_retries: 2\n").unwrap();
+        let l = parse("llm_timeout_secs: 45\nllm_retries: 2\nllm_max_tokens: 4096\nreasoning_effort: low\n").unwrap();
         assert_eq!(l.llm_timeout_secs, Some(45));
         assert_eq!(l.llm_retries, Some(2));
+        assert_eq!(l.llm_max_tokens, Some(4096));
+        assert_eq!(l.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(parse("reasoning_effort: none\n").unwrap().reasoning_effort.as_deref(), Some(""));
+        assert!(parse("reasoning_effort: extreme\n").is_err());
     }
 
     #[test]

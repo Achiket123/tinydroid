@@ -22,6 +22,12 @@ timeout_secs: 600
 llm_timeout_secs: 60
 # Maximum attempts inside llm_timeout_secs.
 llm_retries: 3
+# Output token cap per reply. Reasoning models can spend the whole cap
+# thinking and return content=null (finish_reason=length); that reply is
+# retried concise JSON-only inside the step budget, never fatal.
+llm_max_tokens: 2048
+# Optional, only sent when set (some providers reject the field):
+# reasoning_effort: low
 # How long to wait after launching an app for its first meaningful frame
 # (foreground activity drawn, not launcher/status-only pixels).
 launch_timeout_secs: 30

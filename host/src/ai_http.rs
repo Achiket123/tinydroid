@@ -39,6 +39,28 @@ impl ChatBudget {
     }
 }
 
+/// Provider request options. reasoning_effort is only sent when the user
+/// configured it: unknown fields break some OpenAI-compatible providers,
+/// so the default request shape stays plain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatOptions {
+    pub max_tokens: usize,
+    pub reasoning_effort: Option<String>,
+}
+impl Default for ChatOptions {
+    fn default() -> Self { Self { max_tokens: 2048, reasoning_effort: None } }
+}
+impl ChatOptions {
+    pub fn new(max_tokens: usize, reasoning_effort: Option<String>) -> Self {
+        Self {
+            max_tokens: max_tokens.clamp(128, 32768),
+            reasoning_effort: reasoning_effort
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| matches!(v.as_str(), "minimal" | "low" | "medium" | "high")),
+        }
+    }
+}
+
 static LAST_WORKER_LOG: OnceLock<Mutex<String>> = OnceLock::new();
 fn note_worker_log(line: &str) {
     let slot = LAST_WORKER_LOG.get_or_init(|| Mutex::new(String::new()));
@@ -221,14 +243,78 @@ pub fn json_bool(s: &str, field: &str) -> Option<bool> {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ChatReply { pub content: String, pub reasoning: String, pub finish_reason: String }
+pub struct ChatReply {
+    pub content: String,
+    pub reasoning: String,
+    pub finish_reason: String,
+    /// Provider-reported model (auto-routers differ from the requested id).
+    pub model: String,
+    /// True when message.content was JSON null (reasoning models that ran
+    /// out of output budget before emitting content).
+    pub content_null: bool,
+}
+impl ChatReply {
+    /// One-line summary for logs/reports: never dump the raw provider body.
+    pub fn summary(&self) -> String {
+        format!(
+            "finish_reason={} model={} content={} reasoning_chars={}",
+            if self.finish_reason.is_empty() { "unknown" } else { &self.finish_reason },
+            if self.model.is_empty() { "unknown" } else { &self.model },
+            if self.content_null { "null".to_string() }
+            else if self.content.trim().is_empty() { "empty".to_string() }
+            else { format!("{} chars", self.content.chars().count()) },
+            self.reasoning.chars().count(),
+        )
+    }
+    /// Empty/null content is retryable, not fatal: reasoning models can
+    /// spend the whole output budget thinking (finish_reason=length).
+    pub fn needs_content_retry(&self) -> bool { self.content.trim().is_empty() }
+}
+
+/// Extract a balanced JSON object containing a "tool" field from free text
+/// (reasoning that already decided the action but never reached content).
+pub fn extract_tool_json(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut candidates: Vec<&str> = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc { esc = false; } else if b == b'\\' { esc = true; } else if b == b'"' { in_str = false; }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => stack.push(i),
+            b'}' => if let Some(start) = stack.pop() { candidates.push(&text[start..=i]); },
+            _ => {}
+        }
+    }
+    let batch = candidates.iter().filter(|c| json_field(c, "tool").as_deref() == Some("batch"))
+        .max_by_key(|c| c.len()).copied();
+    batch.or_else(|| candidates.iter().rev()
+        .find(|c| json_field(c, "tool").is_some()).copied())
+        .map(|c| c.to_string())
+}
 
 pub fn extract_reply(body: &str) -> Option<ChatReply> {
-    let content = extract_content(body)?;
     let scope = find_field_value(body, "choices").and_then(|c| find_field_value(c, "message")).unwrap_or(body);
     let reasoning = json_field(scope, "reasoning_content").or_else(|| json_field(scope, "reasoning")).unwrap_or_default();
     let finish_reason = json_field(body, "finish_reason").unwrap_or_default();
-    Some(ChatReply { content, reasoning, finish_reason })
+    let model = json_field(body, "model").unwrap_or_default();
+    let content_token = find_field_value(scope, "content").map(|v| v.trim_start());
+    let content_null = content_token.is_some_and(|v| v.starts_with("null"));
+    let mut content = extract_content(body).unwrap_or_default();
+    if content.trim().is_empty() {
+        // The model may have written the tool call inside reasoning.
+        if let Some(tool) = extract_tool_json(&reasoning) { content = tool; }
+    }
+    if content.trim().is_empty() && reasoning.trim().is_empty() && finish_reason.is_empty() && !content_null {
+        return None;
+    }
+    Some(ChatReply { content, reasoning, finish_reason, model, content_null })
 }
 
 pub fn extract_content(body: &str) -> Option<String> {
@@ -241,6 +327,33 @@ pub fn extract_content(body: &str) -> Option<String> {
         return None;
     }
     json_field(scope, "content")
+}
+
+/// Concise summary of a raw provider body for logs/reports.
+pub fn reply_body_summary(body: &str) -> String {
+    match extract_reply(body) {
+        Some(reply) => reply.summary(),
+        None => format!("unparseable provider body ({} chars)", body.chars().count()),
+    }
+}
+
+/// Append a concise no-reasoning retry instruction to an already-built
+/// request body and raise max_tokens, for empty-content retries inside
+/// the same step budget. The body shape is our own build_request_body.
+fn empty_content_retry_body(body: &str, attempt: usize) -> String {
+    let note = format!(
+        "Retry {attempt}: your previous reply had empty/null content (output budget spent on reasoning). Do not reason. Reply with exactly one short JSON tool object only, no prose, e.g. {{\"tool\":\"wait\",\"ms\":500}}. Use the current screen and verifier state from the last user message.");
+    let message = format!("{{\"role\":\"user\",\"content\":{}}}", json_string(&note));
+    let mut out = body.to_string();
+    if let Some(at) = out.rfind("],\"temperature\"") {
+        out.insert_str(at, &format!(",{message}"));
+    }
+    // Give the retry more output room than the attempt that ran dry.
+    for (from, to) in [("\"max_tokens\":1024", "\"max_tokens\":4096"),
+                       ("\"max_tokens\":2048", "\"max_tokens\":4096")] {
+        if out.contains(from) { out = out.replacen(from, to, 1); break; }
+    }
+    out
 }
 
 pub fn is_loopback(endpoint: &str) -> bool {
@@ -379,6 +492,10 @@ fn transport_detail(error: &ureq::Transport, api_key: Option<&str>) -> String {
 }
 
 pub fn build_request_body(model: &str, messages: &[Message]) -> String {
+    build_request_body_with_options(model, messages, &ChatOptions::default())
+}
+
+pub fn build_request_body_with_options(model: &str, messages: &[Message], options: &ChatOptions) -> String {
     let msgs = messages
         .iter()
         .map(|m| {
@@ -407,9 +524,12 @@ pub fn build_request_body(model: &str, messages: &[Message]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
+    let reasoning = options.reasoning_effort.as_ref()
+        .map(|effort| format!(",\"reasoning_effort\":{}", json_string(effort)))
+        .unwrap_or_default();
     format!(
-        "{{\"model\":{},\"messages\":[{msgs}],\"temperature\":0.1,\"max_tokens\":1024,\"stream\":false}}",
-        json_string(model)
+        "{{\"model\":{},\"messages\":[{msgs}],\"temperature\":0.1,\"max_tokens\":{}{reasoning},\"stream\":false}}",
+        json_string(model), options.max_tokens
     )
 }
 
@@ -439,7 +559,7 @@ fn loggable_request(body: &str, api_key: Option<&str>) -> String {
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         out = out.replace(key, "[redacted]");
     }
-    truncate_log(&out, 4000)
+    truncate_log(&out, 1200)
 }
 
 fn truncate_log(text: &str, max_chars: usize) -> String {
@@ -450,11 +570,13 @@ fn truncate_log(text: &str, max_chars: usize) -> String {
 }
 
 fn loggable_response(body: &str, api_key: Option<&str>) -> String {
+    // Summary first, short snippet only: raw provider bodies (reasoning
+    // dumps) must not flood the console or the error report repeatedly.
     let mut out = body.to_string();
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         out = out.replace(key, "[redacted]");
     }
-    truncate_log(&out, 4000)
+    format!("{} body_snippet={}", reply_body_summary(body), truncate_log(&out, 300))
 }
 
 /// Read a response body in small chunks through a stack buffer.
@@ -486,7 +608,7 @@ fn read_body<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, (Vec<u8>, 
 /// JSON line on stdout. All human logs stay on stderr, inherited by parent.
 fn encode_worker_result(result: &Result<ChatReply, String>) -> String {
     match result {
-        Ok(r) => format!("{{\"ok\":true,\"content\":{},\"reasoning\":{},\"finish_reason\":{}}}", json_string(&r.content), json_string(&r.reasoning), json_string(&r.finish_reason)),
+        Ok(r) => format!("{{\"ok\":true,\"content\":{},\"reasoning\":{},\"finish_reason\":{},\"model\":{},\"content_null\":{}}}", json_string(&r.content), json_string(&r.reasoning), json_string(&r.finish_reason), json_string(&r.model), r.content_null),
         Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json_string(e)),
     }
 }
@@ -497,6 +619,8 @@ fn decode_worker_result(line: &str) -> Result<ChatReply, String> {
             content: json_field(line, "content").ok_or("AI HTTP worker reply missing content")?,
             reasoning: json_field(line, "reasoning").unwrap_or_default(),
             finish_reason: json_field(line, "finish_reason").unwrap_or_default(),
+            model: json_field(line, "model").unwrap_or_default(),
+            content_null: json_bool(line, "content_null").unwrap_or(false),
         }),
         Some(false) => Err(json_field(line, "error").unwrap_or_else(|| "AI HTTP worker failed".into())),
         None => Err(format!("AI HTTP worker sent unparseable reply: {}", truncate_log(line, 300))),
@@ -642,13 +766,37 @@ pub fn chat_with_budget(
     budget: ChatBudget,
 ) -> Result<ChatReply, String> {
     let sends_image = messages.iter().any(|m| m.has_image());
-    validate_endpoint(
-        endpoint,
-        api_key.is_some(),
-        vision || sends_image,
-        consent_remote_screenshots,
-    )?;
+    validate_endpoint(endpoint, api_key.is_some(), vision || sends_image, consent_remote_screenshots)?;
     let body = build_request_body(model, messages);
+    chat_with_body(endpoint, model, api_key, body, vision, consent_remote_screenshots, budget, sends_image)
+}
+
+pub fn chat_with_options(
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&str>,
+    messages: &[Message],
+    vision: bool,
+    consent_remote_screenshots: bool,
+    budget: ChatBudget,
+    options: &ChatOptions,
+) -> Result<ChatReply, String> {
+    let sends_image = messages.iter().any(|m| m.has_image());
+    validate_endpoint(endpoint, api_key.is_some(), vision || sends_image, consent_remote_screenshots)?;
+    let body = build_request_body_with_options(model, messages, options);
+    chat_with_body(endpoint, model, api_key, body, vision, consent_remote_screenshots, budget, sends_image)
+}
+
+fn chat_with_body(
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&str>,
+    body: String,
+    _vision: bool,
+    consent_remote_screenshots: bool,
+    budget: ChatBudget,
+    sends_image: bool,
+) -> Result<ChatReply, String> {
     if use_worker() {
         return chat_via_worker(endpoint, model, api_key, &body, sends_image, consent_remote_screenshots, budget);
     }
@@ -664,7 +812,7 @@ fn chat_direct(
     sends_image: bool,
     budget: ChatBudget,
 ) -> Result<ChatReply, String> {
-    let body = body.to_string();
+    let mut body = body.to_string();
     worker_log(format!("AI LLM request: model={model} endpoint={endpoint} vision={sends_image} body_bytes={} key={} budget={}s max_attempts={} per_attempt_timeouts=connect<=15s/read<=30s/write<=10s/overall<=remaining", body.len(), if api_key.is_some() { "present" } else { "missing" }, budget.timeout.as_secs(), budget.max_attempts));
     worker_log(format!("AI LLM request headers: Content-Type=application/json Accept=application/json Accept-Encoding=identity Connection=close Authorization={}", if api_key.is_some() { "Bearer [redacted]" } else { "none" }));
     worker_log(format!("AI LLM request body: {}", loggable_request(&body, api_key)));
@@ -704,7 +852,33 @@ fn chat_direct(
                         let text = String::from_utf8_lossy(&bytes).into_owned();
                         worker_log(format!("AI LLM response: status={status} attempt={}/{} elapsed={}s/{}s bytes={} content_type={content_type} content_length={content_length} transfer_encoding={transfer_encoding}", attempt + 1, budget.max_attempts, started.elapsed().as_secs(), budget.timeout.as_secs(), text.len()));
                         worker_log(format!("AI LLM response body: {}", loggable_response(&text, api_key)));
-                        return extract_reply(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet_redacted(&text, api_key)));
+                        match extract_reply(&text) {
+                            Some(reply) if reply.needs_content_retry() => {
+                                // finish_reason=length + content=null is
+                                // retryable inside this step budget, never
+                                // a fatal "did not contain message.content".
+                                worker_log(format!("AI LLM empty content reply attempt {}/{}: {}; retrying concise JSON-only within budget", attempt + 1, budget.max_attempts, reply.summary()));
+                                if attempt + 1 < budget.max_attempts
+                                    && budget.bounded_delay(started, Some(Duration::from_millis(250))).is_some() {
+                                    body = empty_content_retry_body(&body, attempt + 2);
+                                    continue;
+                                }
+                                // Attempts exhausted: hand the empty reply
+                                // to the caller for a concise parse retry
+                                // instead of killing the run here.
+                                return Ok(reply);
+                            }
+                            Some(reply) => return Ok(reply),
+                            None => {
+                                worker_log(format!("AI LLM unparseable reply attempt {}/{}: {}", attempt + 1, budget.max_attempts, reply_body_summary(&text)));
+                                if attempt + 1 < budget.max_attempts
+                                    && budget.bounded_delay(started, Some(Duration::from_millis(250))).is_some() {
+                                    body = empty_content_retry_body(&body, attempt + 2);
+                                    continue;
+                                }
+                                return Err(format!("LLM response unparseable after {} attempts: {}", attempt + 1, reply_body_summary(&text)));
+                            }
+                        }
                     }
                     Err((partial, e)) => {
                         let detail = sanitize_detail(&format!("{e} io_kind={:?} os_error={:?}", e.kind(), e.raw_os_error()), api_key);
@@ -774,7 +948,7 @@ mod tests {
         );
         let reply = extract_reply(response).unwrap();
         assert_eq!(reply.reasoning, "thinking");
-        assert!(build_request_body("m", &[]).contains(r#""max_tokens":1024"#));
+        assert!(build_request_body("m", &[]).contains(r#""max_tokens":2048"#));
         let null_content = r#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#;
         assert_eq!(extract_content(null_content), None);
     }
@@ -864,8 +1038,10 @@ mod tests {
         assert!(!logged.contains("QUJDQUJD"));
         let long = "x".repeat(5000);
         let truncated = loggable_response(&long, None);
-        assert!(truncated.contains("[truncated 1000 chars]"));
-        assert_eq!(loggable_response("bad secret123", Some("secret123")), "bad [redacted]");
+        assert!(truncated.len() < 600, "response log must stay concise: {}", truncated.len());
+        assert!(truncated.contains("unparseable provider body"));
+        let redacted = loggable_response("bad secret123", Some("secret123"));
+        assert!(!redacted.contains("secret123") && redacted.contains("[redacted]"));
     }
 
     #[test]
@@ -885,11 +1061,13 @@ mod tests {
 
     #[test]
     fn worker_result_round_trips() {
-        let ok = Ok(ChatReply { content: "{\"tool\":\"tap\",\"x\":1}".into(), reasoning: "think\nstep".into(), finish_reason: "stop".into() });
+        let ok = Ok(ChatReply { content: "{\"tool\":\"tap\",\"x\":1}".into(), reasoning: "think\nstep".into(), finish_reason: "stop".into(), model: "m1".into(), content_null: false });
         let back = decode_worker_result(&encode_worker_result(&ok)).unwrap();
         assert_eq!(back.content, ok.as_ref().unwrap().content);
         assert_eq!(back.reasoning, "think\nstep");
         assert_eq!(back.finish_reason, "stop");
+        assert_eq!(back.model, "m1");
+        assert!(!back.content_null);
         let err: Result<ChatReply, String> = Err("LLM HTTP error 429: slow down".into());
         assert_eq!(decode_worker_result(&encode_worker_result(&err)).unwrap_err(), "LLM HTTP error 429: slow down");
         assert!(decode_worker_result("not json").is_err());
@@ -909,5 +1087,52 @@ mod tests {
         let (partial, err) = read_body(Flaky { sent: false }, 1024).unwrap_err();
         assert_eq!(partial, b"abc");
         assert_eq!(err.raw_os_error(), Some(10014));
+    }
+    #[test]
+    fn content_null_length_reply_is_retryable_not_fatal() {
+        // Exact 31 Dec failure shape: reasoning spent the budget,
+        // finish_reason=length, message.content=null.
+        let body = r#"{"id":"chatcmpl-x","model":"deepseek-v4.1-flash-1214","choices":[{"finish_reason":"length","message":{"role":"assistant","content":null,"refusal":null,"reasoning":"We are on the contacts list screen. Hmm, maybe the back key closed the form..."}}]}"#;
+        let reply = extract_reply(body).expect("null content must still parse as a reply");
+        assert!(reply.content.is_empty());
+        assert!(reply.content_null);
+        assert!(reply.needs_content_retry());
+        assert_eq!(reply.finish_reason, "length");
+        assert_eq!(reply.model, "deepseek-v4.1-flash-1214");
+        let summary = reply.summary();
+        assert!(summary.contains("finish_reason=length"), "{summary}");
+        assert!(summary.contains("content=null"), "{summary}");
+        assert!(summary.contains("reasoning_chars="), "{summary}");
+        assert!(!summary.contains("contacts list screen"), "summary must not dump reasoning: {summary}");
+        assert_eq!(reply_body_summary(body), summary);
+    }
+
+    #[test]
+    fn tool_json_extracted_from_reasoning_when_content_empty() {
+        let body = r#"{"model":"m","choices":[{"finish_reason":"length","message":{"content":null,"reasoning":"The form is filled. I will tap save now. {\"tool\":\"tap\",\"x\":360,\"y\":1240} done thinking"}}]}"#;
+        let reply = extract_reply(body).unwrap();
+        assert_eq!(reply.content, r#"{"tool":"tap","x":360,"y":1240}"#);
+        assert!(!reply.needs_content_retry());
+        assert_eq!(extract_tool_json("no json here"), None);
+        assert_eq!(
+            extract_tool_json(r#"plan {"tool":"batch","actions":[{"tool":"tap","x":1,"y":2},{"tool":"wait","ms":500}]} end"#).as_deref(),
+            Some(r#"{"tool":"batch","actions":[{"tool":"tap","x":1,"y":2},{"tool":"wait","ms":500}]}"#));
+    }
+
+    #[test]
+    fn request_options_max_tokens_and_reasoning_effort() {
+        let plain = build_request_body("m", &[Message::text("user", "hi")]);
+        assert!(plain.contains(r#""max_tokens":2048"#));
+        assert!(!plain.contains("reasoning_effort"), "unknown field must stay out by default");
+        let opts = ChatOptions::new(4096, Some("low".into()));
+        let body = build_request_body_with_options("m", &[Message::text("user", "hi")], &opts);
+        assert!(body.contains(r#""max_tokens":4096"#));
+        assert!(body.contains(r#""reasoning_effort":"low""#));
+        assert_eq!(ChatOptions::new(10, Some("bogus".into())), ChatOptions { max_tokens: 128, reasoning_effort: None });
+        // Empty-content retry body: concise note appended, tokens raised.
+        let retry = empty_content_retry_body(&plain, 2);
+        assert!(retry.contains("empty/null content"));
+        assert!(retry.contains(r#""max_tokens":4096"#));
+        assert!(retry.contains(r#""role":"user""#));
     }
 }

@@ -120,6 +120,11 @@ pub struct ActionEvidence {
     pub kind: String,
     pub typed: Vec<String>,
     pub taps: Vec<TapEvidence>,
+    /// A Back key (Android keycode 4) was pressed in this action.
+    pub back_pressed: bool,
+    /// Back came after typing in the same action and before any save tap:
+    /// it may have closed the form unsaved (destination decides).
+    pub back_after_typing: bool,
 }
 
 pub fn normalize_words(value: &str) -> String {
@@ -156,18 +161,32 @@ pub fn classify_screen(text: &str) -> ScreenKind {
     if has_any(&t, &["no matching", "no results", "not found", "no contacts", "no items", "no records", "nothing found"]) {
         return ScreenKind::SearchEmpty;
     }
+    // Score list vs form instead of trusting field words alone: a contacts
+    // LIST shows search placeholder + heading + rows full of emails/phones,
+    // which contain every field word (name/email/phone/city) and used to
+    // classify as form, contradicting the screenshot in the prompt.
     let fields = ["first name", "last name", "email", "phone", "address", "name", "title", "description", "notes", "city", "company"]
         .iter().filter(|f| has_phrase(&t, f)).count();
     let form_title = has_any(&t, &["create contact", "add contact", "edit contact", "new contact",
         "create record", "add record", "edit record", "new record",
         "create item", "add item", "edit item", "new item", "add new", "create new"]);
-    let save_button = has_any(&t, &["save", "create", "update", "submit"]);
-    // A list search placeholder ("Search by name email phone city") contains
-    // field words; search + new/add entry with no form title is a list.
-    if has_phrase(&t, "search") && has_any(&t, &["new", "add"]) && !form_title {
+    let save_button = has_any(&t, &["save", "submit", "create contact", "add contact", "create record", "add record", "create item", "add item", "update contact", "update record"]);
+    let email_rows = text.matches('@').count();
+    let phone_rows = text.lines().filter(|line| line.chars().filter(|c| c.is_ascii_digit()).count() >= 7).count();
+    let mut list_score = 0usize;
+    if has_phrase(&t, "search") { list_score += 2; }
+    if has_any(&t, &["contacts", "items", "records", "all contacts", "all items", "all records"]) { list_score += 2; }
+    if has_any(&t, &["new", "add"]) && !form_title { list_score += 1; }
+    if email_rows >= 2 { list_score += 3; } else if email_rows == 1 { list_score += 1; }
+    if phone_rows >= 2 { list_score += 2; }
+    let mut form_score = fields.min(3);
+    if form_title { form_score += 4; }
+    if save_button { form_score += 2; }
+    if has_any(&t, &["required", "is required"]) { form_score += 1; }
+    if list_score >= 4 && list_score > form_score {
         return ScreenKind::List;
     }
-    if form_title && fields >= 1 || fields >= 3 || save_button && fields >= 2 {
+    if form_title && fields >= 1 || save_button && fields >= 2 || fields >= 4 && list_score < 4 {
         return ScreenKind::Form;
     }
     let has_edit = has_phrase(&t, "edit");
@@ -203,6 +222,12 @@ pub struct TaskVerifier {
     pub record_tapped: bool,
     pub edited_value: Option<String>,
     pub blocked_repeats: usize,
+    /// Back pressed after typing, before save; destination screen decides
+    /// whether the form closed unsaved or only the keyboard closed.
+    pub pending_back_after_typing: bool,
+    /// The form was closed without saving: typed evidence was discarded
+    /// and one re-entry (NEW/add + refill) is allowed.
+    pub unsaved_back_reset: bool,
     pub last_screen: ScreenKind,
     screen_history: Vec<ScreenKind>,
     action_history: Vec<String>,
@@ -216,6 +241,7 @@ impl TaskVerifier {
             typed_all: vec![], typed_task: vec![], save_tapped: false, save_label: String::new(),
             entry_taps: 0, delete_tapped: false, confirm_tapped: false, search_typed: false,
             record_tapped: false, edited_value: None, blocked_repeats: 0,
+            pending_back_after_typing: false, unsaved_back_reset: false,
             last_screen: ScreenKind::Unknown, screen_history: vec![], action_history: vec![],
             last_fingerprint: String::new(),
         }
@@ -233,6 +259,8 @@ impl TaskVerifier {
         self.search_typed = false;
         self.record_tapped = false;
         self.blocked_repeats = 0;
+        self.pending_back_after_typing = false;
+        self.unsaved_back_reset = false;
         self.action_history.clear();
         if kind != CrudKind::Update { self.edited_value = None; }
     }
@@ -316,6 +344,22 @@ impl TaskVerifier {
                 }
             }
         }
+        if action.back_pressed {
+            let typed_evidence = !self.typed_task.is_empty() || self.typed_unique().is_some();
+            if matches!(self.kind, CrudKind::Create | CrudKind::Update)
+                && !self.save_tapped
+                && (action.back_after_typing || typed_evidence) {
+                self.pending_back_after_typing = true;
+                notes.push("back_after_typing=true pending_destination_check=true".into());
+            } else {
+                notes.push("back_pressed=true".into());
+            }
+        }
+        if self.unsaved_back_reset && (self.entry_taps > 0 || !action.typed.is_empty()) {
+            // Re-entry/refill after an unsaved Back: the reset has served
+            // its purpose, normal loop-breaker rules apply again.
+            self.unsaved_back_reset = false;
+        }
         self.action_history.push(format!("{}|{}", fingerprint, action.signature));
         notes
     }
@@ -329,6 +373,11 @@ impl TaskVerifier {
         let screen = classify_screen(screen_text);
         for tap in &action.taps {
             if self.tap_role(&tap.label, screen) == TapRole::Entry {
+                if self.unsaved_back_reset && self.kind == CrudKind::Create {
+                    // Form closed unsaved by Back: one re-entry is the
+                    // correct next action, not a repeat-create loop.
+                    continue;
+                }
                 if self.kind == CrudKind::Create && (self.save_tapped || self.typed_unique().is_some() && self.entry_taps >= 1 || self.cycle_list_form_list()) {
                     return Some(format!(
                         "blocked repeated {:?} entry tap in create task: already typed {:?}, save_tapped={}, entry_taps={}, screen={}; do not create another record, verify the created record instead",
@@ -353,9 +402,49 @@ impl TaskVerifier {
         }
         None
     }
+    /// Resolve a pending Back-after-typing against the destination screen.
+    /// Form still showing = Back only closed the keyboard, evidence kept.
+    /// List/detail/search-empty = form closed without saving: discard the
+    /// typed/entry/save evidence for this task so the model refills instead
+    /// of being told to tap save on a list. Returns log notes.
+    pub fn observe_destination(&mut self, screen_text: &str) -> Vec<String> {
+        if !self.pending_back_after_typing { return vec![]; }
+        let screen = classify_screen(screen_text);
+        match screen {
+            ScreenKind::Form => {
+                self.pending_back_after_typing = false;
+                vec!["back closed keyboard only; form still showing, typed evidence kept".into()]
+            }
+            ScreenKind::List | ScreenKind::Detail | ScreenKind::SearchEmpty => {
+                self.pending_back_after_typing = false;
+                // Remove this task's typed values from cross-task evidence:
+                // they were never saved, so they must not satisfy
+                // typed_unique or a later Read.
+                for value in &self.typed_task {
+                    if let Some(pos) = self.typed_all.iter().rposition(|v| v == value) {
+                        self.typed_all.remove(pos);
+                    }
+                }
+                self.typed_task.clear();
+                self.entry_taps = 0;
+                self.save_tapped = false;
+                self.save_label.clear();
+                self.edited_value = None;
+                self.blocked_repeats = 0;
+                self.action_history.clear();
+                self.screen_history.clear();
+                self.screen_history.push(screen);
+                self.last_screen = screen;
+                self.unsaved_back_reset = true;
+                vec![format!("form closed without saving after Back (destination screen={}); typed evidence discarded, refill required", screen.as_str())]
+            }
+            _ => vec![],
+        }
+    }
     /// Evaluate the freshly captured screen. Some(evidence) means the task
     /// is deterministically complete and must advance without an LLM done.
     pub fn evaluate(&mut self, screen_text: &str, fingerprint: &str) -> Option<String> {
+        let _ = self.observe_destination(screen_text);
         let screen = classify_screen(screen_text);
         if fingerprint != self.last_fingerprint {
             self.last_fingerprint = fingerprint.to_string();
@@ -422,12 +511,12 @@ impl TaskVerifier {
     pub fn encode_state(&self) -> String {
         let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
         let list = |items: &[String]| hex(&items.join("\n"));
-        format!("kind={}\ntyped_all={}\ntyped_task={}\nsave_tapped={}\nsave_label={}\nentry_taps={}\ndelete_tapped={}\nconfirm_tapped={}\nsearch_typed={}\nrecord_tapped={}\nedited_value={}\nblocked_repeats={}\nscreen_history={}\naction_history={}\nlast_fingerprint={}\n",
+        format!("kind={}\ntyped_all={}\ntyped_task={}\nsave_tapped={}\nsave_label={}\nentry_taps={}\ndelete_tapped={}\nconfirm_tapped={}\nsearch_typed={}\nrecord_tapped={}\nedited_value={}\nblocked_repeats={}\npending_back={}\nunsaved_back={}\nscreen_history={}\naction_history={}\nlast_fingerprint={}\n",
             self.kind.as_str(), list(&self.typed_all), list(&self.typed_task),
             self.save_tapped as u8, hex(&self.save_label), self.entry_taps,
             self.delete_tapped as u8, self.confirm_tapped as u8, self.search_typed as u8,
             self.record_tapped as u8, hex(self.edited_value.as_deref().unwrap_or("")),
-            self.blocked_repeats,
+            self.blocked_repeats, self.pending_back_after_typing as u8, self.unsaved_back_reset as u8,
             self.screen_history.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","),
             list(&self.action_history), self.last_fingerprint)
     }
@@ -461,6 +550,8 @@ impl TaskVerifier {
         let edited = get("edited_value").map(|s| unhex(&s)).unwrap_or_default();
         v.edited_value = (!edited.is_empty()).then_some(edited);
         v.blocked_repeats = get("blocked_repeats").and_then(|x| x.parse().ok()).unwrap_or(0);
+        v.pending_back_after_typing = flag("pending_back");
+        v.unsaved_back_reset = flag("unsaved_back");
         v.screen_history = get("screen_history").unwrap_or_default().split(',')
             .filter_map(|s| match s { "list" => Some(ScreenKind::List), "form" => Some(ScreenKind::Form),
                 "detail" => Some(ScreenKind::Detail), "dialog" => Some(ScreenKind::Dialog),
@@ -477,6 +568,7 @@ impl TaskVerifier {
         let screen = classify_screen(screen_text);
         let t = normalize_words(screen_text);
         let mut done: Vec<String> = Vec::new();
+        if self.unsaved_back_reset { done.push("form closed without saving after Back; typed evidence discarded".into()); }
         if let Some(v) = self.typed_unique() { done.push(format!("already typed unique record {v:?}")); }
         if !self.typed_task.is_empty() { done.push(format!("typed this task: {:?}", self.typed_task)); }
         if self.entry_taps > 0 { done.push(format!("already tapped new/add entry {} time(s)", self.entry_taps)); }
@@ -486,10 +578,12 @@ impl TaskVerifier {
         if self.delete_tapped { done.push("already tapped delete".into()); }
         if self.confirm_tapped { done.push("already confirmed delete".into()); }
         let next = match self.kind {
+            CrudKind::Create if self.unsaved_back_reset => "next expected: the form closed without saving, so tap NEW/add once and refill the exact unique record name, then tap save/create; do not press Back before saving",
             CrudKind::Create if self.save_tapped => "next expected: verify created record on list/detail or done with evidence; do NOT tap NEW/add/create entry again",
             CrudKind::Create if self.typed_unique().is_some() => "next expected: tap save/create once, then verify; do not retype the record or tap NEW again",
             CrudKind::Create => "next expected: tap NEW/add once, fill the form with the exact unique record name, tap save/create",
             CrudKind::Read => "next expected: search/open the exact record and verify its details; do not create a new record",
+            CrudKind::Update if self.unsaved_back_reset => "next expected: the edit form closed without saving, so reopen the record, re-apply the Edited value, then tap save; do not press Back before saving",
             CrudKind::Update if self.save_tapped => "next expected: verify the edited value on list/detail or done with evidence; do not edit or save again",
             CrudKind::Update => "next expected: open the record, edit the name to the Edited value, tap save once",
             CrudKind::Delete if self.confirm_tapped => "next expected: verify the record is gone (search/list/no matching) or done with evidence; do not delete another record",
@@ -1114,11 +1208,12 @@ mod tests {
         assert!(t[4].validate_done("Deleted TinyTest; it is gone from the list", 2, false).is_ok());
     }    fn tap(label: &str, x: f32, y: f32) -> ActionEvidence {
         ActionEvidence { signature: format!("tap:{label}"), kind: "tap".into(), typed: vec![],
-            taps: vec![TapEvidence { x, y, label: label.into() }] }
+            taps: vec![TapEvidence { x, y, label: label.into() }], back_pressed: false, back_after_typing: false }
     }
     fn batch_form(name: &str) -> ActionEvidence {
         ActionEvidence { signature: format!("batch:type:{name}"), kind: "batch".into(),
-            typed: vec![name.into(), "Tester".into(), "tinytest@example.com".into()], taps: vec![] }
+            typed: vec![name.into(), "Tester".into(), "tinytest@example.com".into()], taps: vec![],
+            back_pressed: false, back_after_typing: false }
     }
     const LIST: &str = "CONTACTS Search by name email phone city + NEW Charlotte Lopez";
     const FORM: &str = "Create Contact First name Last name Email Phone City CREATE CONTACT";
@@ -1167,7 +1262,7 @@ mod tests {
         assert!(ev.contains("read evidence"), "{ev}");
         v.reset_for_task(CrudKind::Update);
         v.record_action(&ActionEvidence { signature: "type:edited".into(), kind: "type".into(),
-            typed: vec!["TinyTest-K7QX2 Edited".into()], taps: vec![] },
+            typed: vec!["TinyTest-K7QX2 Edited".into()], taps: vec![], back_pressed: false, back_after_typing: false },
             "Edit Contact First name Last name Email SAVE", 1280., "fp3");
         assert!(v.evaluate("Edit Contact First name TinyTest-K7QX2 Edited SAVE", "fp4").is_none(),
             "edited but not saved");
@@ -1190,7 +1285,7 @@ mod tests {
         let mut v = TaskVerifier::new("TinyTest-K7QX2");
         v.reset_for_task(CrudKind::Create);
         let type_action = ActionEvidence { signature: "type:tinytest k7qx2".into(), kind: "type".into(),
-            typed: vec!["TinyTest-K7QX2".into()], taps: vec![] };
+            typed: vec!["TinyTest-K7QX2".into()], taps: vec![], back_pressed: false, back_after_typing: false };
         v.record_action(&type_action, FORM, 1280., "fp-form");
         assert!(v.check_action(&type_action, FORM, "fp-form").is_some(),
             "same type on same screen blocked");
@@ -1220,5 +1315,57 @@ mod tests {
         let restored = TaskVerifier::decode_state(&a, &v.encode_state());
         assert!(restored.save_tapped && restored.typed_all.iter().any(|x| x == "TinyTest"));
     }
+    #[test] fn classify_contacts_list_with_rows_is_list_not_form() {
+        // Exact OCR shape from the 31 Dec run: heading + search placeholder
+        // + rows of emails/phones. Field words everywhere, still a list.
+        let list = "[35,90,233,26] CONTACTS 8\n[61,218,484,29] Q Search name, email, phone, city...\n[56,343,296,49] AR Abigail Rivera\n[150,396,395,24] abigail.rivera@x.dummyjson.com\n[150,439,226,16] +91 228-363-7806\n[56,523,340,49] AJ Alexander Jones\n[150,576,429,24] alexander.jones@x.dummyjson.com\n[150,619,226,16] +91 555-010-2030";
+        assert_eq!(classify_screen(list), ScreenKind::List);
+        assert_eq!(classify_screen(FORM), ScreenKind::Form);
+        assert_eq!(classify_screen("Edit Contact First name Last name Email Phone SAVE"), ScreenKind::Form);
+        assert_eq!(classify_screen("TinyTest-K7QX2 Tester tinytest@example.com Phone City Edit Delete"), ScreenKind::Detail);
+    }
+    #[test] fn back_after_typing_to_list_resets_unsaved_create() {
+        let mut v = TaskVerifier::new("TinyTest-5C782");
+        v.reset_for_task(CrudKind::Create);
+        v.evaluate(LIST, "a");
+        v.record_action(&tap("+ NEW", 630., 106.), LIST, 1280., "a");
+        v.evaluate(FORM, "b");
+        let mut batch = batch_form("TinyTest-5C782");
+        batch.back_pressed = true;
+        batch.back_after_typing = true;
+        let notes = v.record_action(&batch, FORM, 1280., "b");
+        assert!(notes.iter().any(|n| n.contains("back_after_typing=true")), "{notes:?}");
+        assert!(v.pending_back_after_typing);
+        // Destination is the list: form closed unsaved.
+        let notes = v.observe_destination(LIST);
+        assert!(notes.iter().any(|n| n.contains("closed without saving")), "{notes:?}");
+        assert!(v.unsaved_back_reset);
+        assert!(v.typed_task.is_empty() && v.typed_unique().is_none());
+        assert_eq!(v.entry_taps, 0);
+        assert!(!v.save_tapped);
+        assert!(v.evaluate(LIST, "c").is_none(), "unsaved create must not advance");
+        let summary = v.state_summary(LIST);
+        assert!(summary.contains("screen=list"), "{summary}");
+        assert!(summary.contains("closed without saving"), "{summary}");
+        assert!(summary.contains("refill"), "{summary}");
+        // One re-entry is allowed, not blocked as a repeat-create loop.
+        assert!(v.check_action(&tap("+ NEW", 630., 106.), LIST, "c").is_none());
+        // State round-trips.
+        let restored = TaskVerifier::decode_state("TinyTest-5C782", &v.encode_state());
+        assert!(restored.unsaved_back_reset);
+    }
+    #[test] fn back_closing_keyboard_only_keeps_form_evidence() {
+        let mut v = TaskVerifier::new("TinyTest-5C782");
+        v.reset_for_task(CrudKind::Create);
+        v.record_action(&tap("+ NEW", 630., 106.), LIST, 1280., "a");
+        let mut batch = batch_form("TinyTest-5C782");
+        batch.back_pressed = true;
+        batch.back_after_typing = true;
+        v.record_action(&batch, FORM, 1280., "b");
+        let notes = v.observe_destination(FORM);
+        assert!(notes.iter().any(|n| n.contains("keyboard only")), "{notes:?}");
+        assert!(!v.unsaved_back_reset);
+        assert!(v.typed_unique().is_some());
+        assert!(v.state_summary(FORM).contains("tap save/create once"));
+    }
 }
-
