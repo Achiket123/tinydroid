@@ -171,8 +171,20 @@ fn become_(open: &str, script: &str, age: f64, keep: Option<String>, m: &mut Mac
     if let Some(t) = talk { t.leave(); }
     let mut v: Vec<String> = ["--open", open, "--script", script, "--age"].iter().map(|x| x.to_string()).collect();
     v.push(age.to_string());
+    // An AI run in the restart script must resume step/task in the new
+    // process, not restart at step 1 (state file path rides the env).
+    let script_has_ai = script.split(';').any(|c| c.trim().starts_with("ai "));
+    if script_has_ai { v.push("--ai-resume".into()); }
     let mut a = std::env::args().skip(1);
-    while let Some(x) = a.next() { if ["--open", "--script", "--age", "--fds", "--adb-fds"].contains(&x.as_str()) { a.next(); } else if x == "--link" { break; } else { v.push(x); } }
+    while let Some(x) = a.next() {
+        if ["--open", "--script", "--age", "--fds", "--adb-fds"].contains(&x.as_str()) { a.next(); }
+        else if x == "--link" { break; }
+        // The positional ai "GOAL" would override --script and restart the
+        // AI run from step 1 in the new app; the script already carries it.
+        else if x == "ai" { a.next(); }
+        else if x == "--ai-resume" { /* re-added above when the script has ai */ }
+        else { v.push(x); }
+    }
     if let Some(k) = keep { v.push("--fds".into()); v.push(k); }
     if let Some(a) = adb { a.finish(m); v.push("--adb-fds".into()); v.push(a.keep()); }
     leave(m);
@@ -223,13 +235,18 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, ai_endpoint: String, ai_model: String, ai_max_steps: usize, ai_timeout: u64, ai_settle_secs: u64, ai_save: Option<String>, ai_replay: Option<String>, ai_vision: bool, ai_consent_screenshots: bool, ai_package: Option<String>, ai_report: Option<String>, ai_memory: Option<String>, ai_screenshot_dir: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, ai_endpoint: String, ai_model: String, ai_max_steps: usize, ai_timeout: u64, ai_settle_secs: u64, ai_save: Option<String>, ai_replay: Option<String>, ai_vision: bool, ai_consent_screenshots: bool, ai_package: Option<String>, ai_report: Option<String>, ai_memory: Option<String>, ai_screenshot_dir: String, ai_resume: bool, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// The kinds of --trace, by name
 fn traces(v: &str) -> u32 { v.split(',').map(|t| match t { "class" => T_CLASS, "call" => T_CALL, "exc" => T_EXC, "native" => T_NATIVE, "gc" => T_GC, "thread" => T_THREAD, "jni" => T_JNI, "svc" => T_SVC, "step" => T_STEP, "slow" => T_SLOW, _ => 0 }).fold(0, |x, y| x | y) }
 fn serve_ai_goal(cmds: &[String]) -> Result<Option<&str>, String> {
     if cmds.is_empty() { return Ok(None); }
-    if cmds.len() != 1 { return Err("with --serve, only one startup AI command is supported".into()); }
-    let Some(goal) = cmds[0].strip_prefix("ai ") else {
+    // After an app Open the restart script is "wait N; ai GOAL": the wait is
+    // the leftover settle time, the AI run then resumes in the new app.
+    let mut rest = cmds;
+    while rest.first().is_some_and(|c| c.trim().starts_with("wait ")) { rest = &rest[1..]; }
+    if rest.is_empty() { return Ok(None); }
+    if rest.len() != 1 { return Err("with --serve, only one startup AI command is supported".into()); }
+    let Some(goal) = rest[0].strip_prefix("ai ") else {
         return Err("with --serve, the startup script must begin with ai \"GOAL\"".into());
     };
     if goal.trim().is_empty() { return Err("ai requires a goal".into()); }
@@ -246,13 +263,19 @@ mod serve_script_tests {
     }
 
     #[test]
+    fn accepts_wait_before_ai_goal_after_app_open() {
+        let commands = vec!["wait 250".to_string(), "ai inspect screen".to_string()];
+        assert_eq!(serve_ai_goal(&commands), Ok(Some("inspect screen")));
+    }
+
+    #[test]
     fn allows_no_startup_script() {
         assert_eq!(serve_ai_goal(&[]), Ok(None));
     }
 
     #[test]
     fn rejects_other_or_multiple_serve_commands() {
-        assert!(serve_ai_goal(&["wait 100".to_string()]).is_err());
+        assert_eq!(serve_ai_goal(&["wait 100".to_string()]), Ok(None));
         assert!(serve_ai_goal(&["ai inspect".to_string(), "wait 100".to_string()]).is_err());
         assert!(serve_ai_goal(&["ai ".to_string()]).is_err());
     }
@@ -266,7 +289,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 40, ai_timeout: 600, ai_settle_secs: 4, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_memory: None, ai_screenshot_dir: "ai-screenshots".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 40, ai_timeout: 600, ai_settle_secs: 4, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_memory: None, ai_screenshot_dir: "ai-screenshots".into(), ai_resume: false, cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -321,6 +344,7 @@ fn main() {
             "--ai-report" => o.ai_report = Some(v),
             "--ai-memory" => o.ai_memory = Some(v),
             "--ai-screenshot-dir" => o.ai_screenshot_dir = v,
+            "--ai-resume" => { o.ai_resume = true; i -= 1; }
             "--sys" => o.sys = v,
             "--data" => o.data = v,
             "--share" => o.share = v,
@@ -565,7 +589,10 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
                 let to = match e { Event::Home => String::new(), Event::Open(x) => x, _ => continue };
                 // one app at a time: the next one gets a process without any past
                 let left = end.saturating_sub(m.vm.host.now()) / 1_000_000;
-                let rest = std::iter::once(format!("wait {left}")).chain(cmds[at.get() + 1..].iter().cloned()).collect::<Vec<_>>().join("; ");
+                // If the current command is the AI run, it continues in the
+                // new app process (resuming step/task); other commands are done.
+                let from = if cmds.get(at.get()).is_some_and(|c| c.trim().starts_with("ai ")) { at.get() } else { at.get() + 1 };
+                let rest = std::iter::once(format!("wait {left}")).chain(cmds[from..].iter().cloned()).collect::<Vec<_>>().join("; ");
                 let fds = page.as_ref().and_then(|w| w.borrow().keep());
                 become_(&to, &rest, t0.elapsed().as_secs_f64(), fds, m, &mut adb, &mut None);
             }
@@ -582,7 +609,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     };
     if page.is_some() {
         if let Some(goal) = serve_ai_goal(&cmds)? {
-            let config = ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, timeout_secs: o.ai_timeout, settle_secs: o.ai_settle_secs, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), memory: o.ai_memory.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) };
+            let config = ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, timeout_secs: o.ai_timeout, settle_secs: o.ai_settle_secs, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), memory: o.ai_memory.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), resume: o.ai_resume, controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) };
             at.set(0);
             // exposed to JS via WebSocket; the AI loop writes transcript/status messages
             let _ = page.as_ref().map(|p| p.borrow_mut().tell(&format!("ai-goal {}", goal)));
@@ -649,7 +676,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
         // the hands of a script. They are a program's, not a person's: for an app under development, or it ends here
         macro_rules! hand { () => { match m.robot() { Ok(r) => r, Err(e) => { leave(&mut m); return Err(format!("{}: {e}", w[0])); } } } }
         match w[0] {
-            "ai" => ai::run(&mut m, c[3..].trim(), &ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, timeout_secs: o.ai_timeout, settle_secs: o.ai_settle_secs, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), memory: o.ai_memory.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) }, &mut run_for, ai_view.clone())?,
+            "ai" => ai::run(&mut m, c[3..].trim(), &ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, timeout_secs: o.ai_timeout, settle_secs: o.ai_settle_secs, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), memory: o.ai_memory.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), resume: o.ai_resume, controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) }, &mut run_for, ai_view.clone())?,
             "wait" => run_for(&mut m, f(1) as u64, false),
             // the test app (tests/suite), for as long as it takes
             "suite" => { let e = std::time::Instant::now() + std::time::Duration::from_millis(f(1) as u64); while !SUITE.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < e { run_for(&mut m, 100, false); } run_for(&mut m, 300, false); }
