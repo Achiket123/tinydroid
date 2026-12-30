@@ -37,6 +37,15 @@ pub struct Config {
     pub screenshot_max_dim: usize,
     pub screenshot_quality: i32,
     pub screenshot_max_bytes: usize,
+    /// Frame watcher: sample frames, wait until the screen is stable
+    /// (diff below threshold for stable_ms) instead of a fixed settle,
+    /// and send only the selected changed/stable keyframe to the LLM.
+    pub watcher_enabled: bool,
+    pub watcher_fps: u32,
+    /// Percent of sampled pixels that must change to count as motion.
+    pub watcher_threshold_pct: f64,
+    pub watcher_stable_ms: u64,
+    pub watcher_max_wait_ms: u64,
     /// True when this process is the re-exec after an app Open: resume
     /// step/task from the state file instead of restarting at step 1.
     pub resume: bool,
@@ -538,30 +547,96 @@ fn pace_delay(since_last: Duration, min_interval: Duration) -> Duration {
 /// 2s budget killed the run right after Open with an empty tree.
 const CAPTURE_TIMEOUT_SECS: u64 = 10;
 
-fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), tree: &str, config: &Config) -> Result<(usize, usize, Vec<u8>), String> {
+/// Grayscale thumbnail signature of a frame: cheap to diff at watcher fps
+/// without keeping full frames. 32x32 box-averaged luminance.
+fn frame_signature(pixels: &[u32], w: usize, h: usize) -> Vec<u8> {
+    if w == 0 || h == 0 || pixels.is_empty() { return vec![0; 32 * 32]; }
+    let small = downscale(pixels, w, h, 32, 32);
+    small.iter().map(|px| {
+        let (r, g, b) = ((px & 0xff) as u32, ((px >> 8) & 0xff) as u32, ((px >> 16) & 0xff) as u32);
+        ((r * 299 + g * 587 + b * 114) / 1000) as u8
+    }).collect()
+}
+/// Percent of signature cells whose luminance moved materially (>18/255).
+/// A spinner/cursor touches a few cells; a screen change touches many.
+fn frame_diff_pct(a: &[u8], b: &[u8]) -> f64 {
+    if a.is_empty() || b.is_empty() { return 100.0; }
+    let n = a.len().min(b.len());
+    let changed = (0..n).filter(|&i| a[i].abs_diff(b[i]) > 18).count();
+    changed as f64 * 100.0 / n as f64
+}
+/// 64-bit average perceptual hash of the signature, for logs/memory.
+fn frame_phash(sig: &[u8]) -> u64 {
+    if sig.is_empty() { return 0; }
+    let avg = sig.iter().map(|&v| v as u64).sum::<u64>() / sig.len() as u64;
+    let mut hash = 0u64;
+    for i in 0..64 {
+        let v = sig[i * sig.len() / 64] as u64;
+        if v >= avg { hash |= 1 << i; }
+    }
+    hash
+}
+fn watcher_interval_ms(fps: u32) -> u64 { (1000 / fps.clamp(1, 30) as u64).max(33) }
+
+fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), tree: &str, config: &Config) -> Result<(usize, usize, Vec<u8>, Vec<u8>), String> {
     let started = Instant::now();
-    let end = started + Duration::from_secs(CAPTURE_TIMEOUT_SECS);
+    let first_deadline = started + Duration::from_secs(CAPTURE_TIMEOUT_SECS.max(config.watcher_max_wait_ms / 1000));
+    let interval = watcher_interval_ms(config.watcher_fps);
     let mut attempts = 0usize;
+    let mut frames = 0usize;
+    let mut changed_frames = 0usize;
+    let mut prev_sig: Option<Vec<u8>> = None;
+    let mut stable_since: Option<Instant> = None;
     let mut last_log = 0u64;
     let mut pixels = loop {
         attempts += 1;
-        if let Some(p) = m.grab() { if !p.is_empty() { break p; } }
-        if Instant::now() >= end {
-            let (w, h) = m.size();
-            return Err(format!("screenshot capture failed after {:.1}s: grab() returned no frame in {attempts} attempts (size={w}x{h}, tree_empty={}, tree_bytes={}); app may still be launching or not drawing", started.elapsed().as_secs_f64(), tree.is_empty(), tree.len()));
+        match m.grab() {
+            Some(p) if !p.is_empty() => {
+                frames += 1;
+                let (w, h) = m.size();
+                let sig = frame_signature(&p, w.max(0) as usize, h.max(0) as usize);
+                if !config.watcher_enabled { break p; }
+                let diff = prev_sig.as_ref().map(|prev| frame_diff_pct(prev, &sig));
+                match diff {
+                    None => { stable_since = Some(Instant::now()); }
+                    Some(d) if d < config.watcher_threshold_pct => {
+                        if stable_since.is_none() { stable_since = Some(Instant::now()); }
+                    }
+                    Some(_) => { changed_frames += 1; stable_since = None; }
+                }
+                let stable_for = stable_since.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
+                let waited_ms = started.elapsed().as_millis() as u64;
+                if frames >= 2 && stable_for >= config.watcher_stable_ms {
+                    eprintln!("AI watcher: stable keyframe after {:.1}s frames={frames} changed={changed_frames} diff={:.2}% phash={:016x} (fps={} threshold={:.2}% stable={}ms)", started.elapsed().as_secs_f64(), diff.unwrap_or(0.0), frame_phash(&sig), config.watcher_fps, config.watcher_threshold_pct, config.watcher_stable_ms);
+                    break p;
+                }
+                if waited_ms >= config.watcher_max_wait_ms && frames >= 2 {
+                    eprintln!("AI watcher: max_wait {}ms reached, sending latest keyframe frames={frames} changed={changed_frames} diff={:.2}% phash={:016x}", config.watcher_max_wait_ms, diff.unwrap_or(0.0), frame_phash(&sig));
+                    break p;
+                }
+                prev_sig = Some(sig);
+                settle(m, interval, false);
+            }
+            _ => {
+                if Instant::now() >= first_deadline {
+                    let (w, h) = m.size();
+                    return Err(format!("screenshot capture failed after {:.1}s: grab() returned no frame in {attempts} attempts (size={w}x{h}, tree_empty={}, tree_bytes={}); app may still be launching or not drawing", started.elapsed().as_secs_f64(), tree.is_empty(), tree.len()));
+                }
+                let waited = started.elapsed().as_secs();
+                if waited >= last_log + 2 { last_log = waited; let (w, h) = m.size(); eprintln!("AI capture: waiting for first frame {waited}s (size={w}x{h} tree_empty={} attempts={attempts})", tree.is_empty()); }
+                settle(m, 100, false);
+            }
         }
-        let waited = started.elapsed().as_secs();
-        if waited >= last_log + 2 { last_log = waited; let (w, h) = m.size(); eprintln!("AI capture: waiting for first frame {waited}s/{CAPTURE_TIMEOUT_SECS}s (size={w}x{h} tree_empty={} attempts={attempts})", tree.is_empty()); }
-        settle(m, 100, false);
     };
     let (w, h) = m.size();
     if w == 0 || h == 0 { return Err(format!("screenshot capture failed: screen size is {w}x{h} after {:.1}s ({attempts} attempts)", started.elapsed().as_secs_f64())); }
     if pixels.len() < (w as usize) * (h as usize) { return Err(format!("screenshot capture failed: frame has {} pixels, expected {} for {w}x{h}", pixels.len(), (w as usize) * (h as usize))); }
+    let sig = frame_signature(&pixels, w as usize, h as usize);
     overlay_clickables(w as usize, h as usize, &mut pixels, tree);
     let (sw, sh, jpeg) = encode_sized(&pixels, w as usize, h as usize, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes);
-    eprintln!("AI screenshot: {w}x{h} -> {sw}x{sh} jpeg_bytes={} capture_wait={:.1}s attempts={attempts}", jpeg.len(), started.elapsed().as_secs_f64());
+    eprintln!("AI screenshot: {w}x{h} -> {sw}x{sh} jpeg_bytes={} capture_wait={:.1}s attempts={attempts} watcher_frames={frames}", jpeg.len(), started.elapsed().as_secs_f64());
     if jpeg.is_empty() { return Err(format!("screenshot capture failed: JPEG encode produced 0 bytes for {w}x{h}")); }
-    Ok((sw, sh, jpeg))
+    Ok((sw, sh, jpeg, sig))
 }
 
 /// Run state that must survive the process re-exec when an app Opens
@@ -686,7 +761,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     }
     let start = Instant::now() - Duration::from_millis(resumed.as_ref().map(|st| st.elapsed_ms).unwrap_or(0));
     let timeout = Duration::from_secs(config.timeout_secs.clamp(30, 1800));
-    eprintln!("AI run: goal={goal:?} model={} endpoint={} vision={} max_steps={} timeout={}s settle={}s pacing={} screenshot<={}px/q{}/{}KB key={} ({})", config.model, config.endpoint, config.vision, config.max_steps, timeout.as_secs(), config.settle_secs, if config.unlimited_tokens { "off (unlimited tokens)".to_string() } else { format!("{}s", min_llm_interval(config).as_secs()) }, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes / 1024, if api_key.is_some() { "present" } else { "missing" }, config.api_key_env);
+    eprintln!("AI run: goal={goal:?} model={} endpoint={} vision={} max_steps={} timeout={}s settle={}s pacing={} screenshot<={}px/q{}/{}KB watcher={} key={} ({})", config.model, config.endpoint, config.vision, config.max_steps, timeout.as_secs(), config.settle_secs, if config.unlimited_tokens { "off (unlimited tokens)".to_string() } else { format!("{}s", min_llm_interval(config).as_secs()) }, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes / 1024, if config.watcher_enabled { format!("{}fps/threshold{:.2}%/stable{}ms/max{}ms", config.watcher_fps, config.watcher_threshold_pct, config.watcher_stable_ms, config.watcher_max_wait_ms) } else { "off".into() }, if api_key.is_some() { "present" } else { "missing" }, config.api_key_env);
     // Target 3: goal -> task, graph/vector memory, agent report.
     let mut memory = Memory::load(config.memory.clone());
     let planner = memory.planner_context(goal);
@@ -716,6 +791,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     let mut assertions = Vec::<String>::new();
     let mut executed = resumed.as_ref().map(|st| st.executed).unwrap_or(0);
     let mut last_llm: Option<Instant> = None;
+    let mut last_sent_sig: Option<Vec<u8>> = None;
     let mut task_actions = resumed.as_ref().map(|st| st.task_actions).unwrap_or(0);
     let mut task_typed = resumed.as_ref().map(|st| st.task_typed).unwrap_or(false);
     let mut done_rejections = resumed.as_ref().map(|st| st.done_rejections).unwrap_or(0);
@@ -737,11 +813,16 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         prune_history(&mut history);
         let mut shot_hash = String::from("no-shot");
         match capture_screenshot(m, settle, &tree, config) {
-            Ok((sw, sh, jpeg)) => {
-                shot_hash = hash_text(&ai_http::b64(&jpeg));
+            Ok((sw, sh, jpeg, sig)) => {
+                shot_hash = format!("{:016x}", frame_phash(&sig));
+                let unchanged_note = match &last_sent_sig {
+                    Some(prev) => { let d = frame_diff_pct(prev, &sig); eprintln!("AI watcher: keyframe diff vs last sent = {d:.2}%"); if d < config.watcher_threshold_pct { "\nWatcher: screen is unchanged since the last step; do not repeat the same action, choose a different one or done with evidence." } else { "" } }
+                    None => "",
+                };
+                last_sent_sig = Some(sig);
                 let path = screenshot_run_dir.join(format!("step-{step:03}.jpg"));
                 std::fs::write(&path, &jpeg).map_err(|e| format!("cannot save AI screenshot {}: {e}", path.display()))?;
-                let screen = format!("{screen}\nShot {sw}x{sh} downscaled; reply coords in original {width}x{height}.");
+                let screen = format!("{screen}\nShot {sw}x{sh} downscaled; reply coords in original {width}x{height}.{unchanged_note}");
                 if config.vision { history.push(ai_http::Message::with_image("user", screen, ai_http::b64(&jpeg))) } else { history.push(ai_http::Message::text("user", screen)); }
             }
             Err(detail) => {
@@ -857,7 +938,11 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         // the next process resumes at step+1 on the same task from here.
         save_resume_state(&state_path, &ResumeState { goal_hash: hash_text(goal), next_step: step + 1, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, elapsed_ms: start.elapsed().as_millis() as u64 });
         let executed_result = execute(m, &action, settle)?;
-        if executed_result.is_none() && config.settle_secs > 0 {
+        if executed_result.is_none() && config.watcher_enabled {
+            // No fixed settle: the watcher samples frames at the next
+            // capture and waits until the screen is actually stable.
+            set_status(&controls, "watcher: waiting for stable screen");
+        } else if executed_result.is_none() && config.settle_secs > 0 {
             // Let the app finish animating/loading before the next screenshot.
             set_status(&controls, &format!("settling {}s after action", config.settle_secs));
             let until = Instant::now() + Duration::from_secs(config.settle_secs.min(30));
@@ -1064,6 +1149,26 @@ mod tests {
         assert!(pruned.lines().count() <= 36); assert!(pruned.len() <= 2400);
         assert_eq!(pace_delay(Duration::from_secs(3), Duration::from_secs(12)), Duration::from_secs(9));
         assert_eq!(pace_delay(Duration::from_secs(20), Duration::from_secs(12)), Duration::ZERO);
+    }
+
+    #[test]
+    fn watcher_diff_detects_stable_and_changed_frames() {
+        let (w, h) = (64usize, 64usize);
+        let dark = vec![0xff00_0000; w * h];
+        let mut half = dark.clone();
+        for px in half.iter_mut().take(w * h / 2) { *px = 0xffff_ffff; }
+        let a = frame_signature(&dark, w, h);
+        let b = frame_signature(&half, w, h);
+        assert_eq!(frame_diff_pct(&a, &a), 0.0);
+        assert!(frame_diff_pct(&a, &b) > 40.0, "half-screen change: {}", frame_diff_pct(&a, &b));
+        // A tiny spinner-sized change stays under a 1% threshold.
+        let mut spinner = dark.clone();
+        spinner[0] = 0xffff_ffff;
+        assert!(frame_diff_pct(&a, &frame_signature(&spinner, w, h)) < 1.0);
+        assert_ne!(frame_phash(&a), frame_phash(&b));
+        assert_eq!(watcher_interval_ms(5), 200);
+        assert_eq!(watcher_interval_ms(0), 1000);
+        assert_eq!(watcher_interval_ms(100), 33);
     }
 
     #[test]

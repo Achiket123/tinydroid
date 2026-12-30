@@ -18,7 +18,21 @@ pacing_secs: 12
 
 timeout_secs: 600
 max_steps: 40
+# settle_secs is the fixed wait after an action, used only when the
+# watcher below is disabled.
 settle_secs: 4
+
+# Frame watcher: samples frames at fps, diffs them (perceptual/pixel
+# diff, no extra AI), and only sends the keyframe once the screen is
+# stable: diff below threshold percent for stable_ms. Gives up waiting
+# at max_wait_ms and sends the latest frame. Faster than a fixed settle
+# on quick screens, safer on slow loading screens.
+watcher:
+  enabled: true
+  fps: 5
+  threshold: 1.0
+  stable_ms: 700
+  max_wait_ms: 8000
 
 vision: true
 consent_screenshots: true

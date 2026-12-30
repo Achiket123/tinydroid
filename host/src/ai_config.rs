@@ -29,6 +29,11 @@ pub struct FileConfig {
     pub screenshot_max_dim: Option<usize>,
     pub screenshot_quality: Option<i32>,
     pub screenshot_max_bytes: Option<usize>,
+    pub watcher_enabled: Option<bool>,
+    pub watcher_fps: Option<u32>,
+    pub watcher_threshold_pct: Option<f64>,
+    pub watcher_stable_ms: Option<u64>,
+    pub watcher_max_wait_ms: Option<u64>,
     pub package: Option<String>,
     pub report: Option<String>,
     pub save: Option<String>,
@@ -87,9 +92,9 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
             continue;
         }
         if indent == 0 { section.clear(); }
-        // Nested screenshot keys get the screenshot_ prefix; ai: is transparent.
-        let key = if section == "screenshot" && !key.starts_with("screenshot_") {
-            format!("screenshot_{key}")
+        // Nested screenshot/watcher keys get their section prefix; ai: is transparent.
+        let key = if (section == "screenshot" || section == "watcher") && !key.starts_with(&format!("{section}_")) {
+            format!("{section}_{key}")
         } else { key };
         let bad = |what: &str| format!("line {line_no}: {key} must be {what}, got {value:?}");
         let s = || unquote(value);
@@ -115,6 +120,11 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
                 let v: usize = value.parse().map_err(|_| bad("a whole number"))?;
                 c.screenshot_max_bytes = Some(if key.ends_with("_kb") { v * 1024 } else { v });
             }
+            "watcher" | "watcher_enabled" | "ai_watcher" => b(&mut c.watcher_enabled)?,
+            "watcher_fps" | "ai_watcher_fps" => c.watcher_fps = Some(value.parse().map_err(|_| bad("a whole number"))?),
+            "watcher_threshold" | "watcher_threshold_pct" | "ai_watcher_threshold" => c.watcher_threshold_pct = Some(value.trim_end_matches('%').parse().map_err(|_| bad("a number (percent)"))?),
+            "watcher_stable_ms" | "ai_watcher_stable_ms" => u(&mut c.watcher_stable_ms)?,
+            "watcher_max_wait_ms" | "watcher_max_wait" | "ai_watcher_max_wait_ms" => u(&mut c.watcher_max_wait_ms)?,
             "package" | "ai_package" => c.package = Some(s()),
             "report" | "ai_report" => c.report = Some(s()),
             "save" | "ai_save" => c.save = Some(s()),
@@ -152,6 +162,13 @@ mod tests {
         assert_eq!(c.screenshot_max_bytes, Some(64 * 1024));
         assert_eq!(c.max_steps, Some(60));
         assert_eq!(c.settle_secs, Some(2));
+        let w = parse("watcher:\n  enabled: true\n  fps: 8\n  threshold: 2.5\n  stable_ms: 500\n  max_wait_ms: 6000\n").unwrap();
+        assert_eq!(w.watcher_enabled, Some(true));
+        assert_eq!(w.watcher_fps, Some(8));
+        assert_eq!(w.watcher_threshold_pct, Some(2.5));
+        assert_eq!(w.watcher_stable_ms, Some(500));
+        assert_eq!(w.watcher_max_wait_ms, Some(6000));
+        assert_eq!(parse("watcher_fps: 3\n").unwrap().watcher_fps, Some(3));
     }
 
     #[test]
