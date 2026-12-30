@@ -30,7 +30,8 @@ impl Task {
         t.assertion = Assertion::ScreenContains(evidence[0].into());
         t
     }
-    pub fn from_goal(goal: &str) -> Vec<Task> {
+    pub fn from_goal(goal: &str) -> Vec<Task> { Self::from_goal_with_record(goal, "TinyTest") }
+    pub fn from_goal_with_record(goal: &str, record_name: &str) -> Vec<Task> {
         // Planner MVP: split goal on 'then' / ';' into sequential tasks.
         // A CRUD goal is expanded so the model cannot pass by merely opening
         // the app and describing what could be tested.
@@ -46,10 +47,10 @@ impl Task {
                 }
                 let prefix = prefix.trim();
                 if prefix.len() > 3 { tasks.push(Task::new(prefix, tasks.is_empty())); }
-                tasks.push(Task::crud("Create: add a new test record with a unique name (e.g. TinyTest) and save it", 2, true, &["created", "saved", "added"]));
-                tasks.push(Task::crud("Read: find and open the test record just created and verify its details are visible", 1, false, &["found", "visible", "opened", "shown"]));
-                tasks.push(Task::crud("Update: edit the test record (change a field, e.g. append Edited to the name) and save it", 2, true, &["updated", "edited", "saved", "changed"]));
-                tasks.push(Task::crud("Delete: delete the test record, confirm any dialog, and verify it is gone", 2, false, &["deleted", "removed", "gone"]));
+                tasks.push(Task::crud(&format!("Create: add a new test record named exactly {record_name} and save it"), 2, true, &["created", "saved", "added"]));
+                tasks.push(Task::crud(&format!("Read: find and open the {record_name} record just created and verify its details are visible"), 1, false, &["found", "visible", "opened", "shown"]));
+                tasks.push(Task::crud(&format!("Update: edit the {record_name} record (append Edited to the name, giving {record_name} Edited) and save it"), 2, true, &["updated", "edited", "saved", "changed"]));
+                tasks.push(Task::crud(&format!("Delete: delete the {record_name} Edited record, confirm any dialog, and verify it is gone"), 2, false, &["deleted", "removed", "gone"]));
             } else {
                 tasks.push(Task::new(part, tasks.is_empty()));
             }
@@ -76,6 +77,430 @@ impl Task {
             return Err(format!("summary must state observed evidence (one of: {})", self.evidence.join(", ")));
         }
         Ok(())
+    }
+}
+
+// ---------- deterministic CRUD task verifier / loop breaker ----------
+//
+// The LLM proposes actions; it does not get to decide alone whether a CRUD
+// task is done, and it must not repeat a create cycle it already finished.
+// Evidence comes from actions actually executed (typed values, tapped
+// labels inferred from tree/OCR boxes) plus the next captured screen text.
+// Generic CRUD semantics only: no app-specific names or layouts.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CrudKind { Create, Read, Update, Delete, #[default] Other }
+impl CrudKind {
+    pub fn from_title(title: &str) -> Self {
+        let t = title.trim().to_lowercase();
+        if t.starts_with("create") { Self::Create }
+        else if t.starts_with("read") { Self::Read }
+        else if t.starts_with("update") { Self::Update }
+        else if t.starts_with("delete") { Self::Delete }
+        else { Self::Other }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Create => "create", Self::Read => "read", Self::Update => "update", Self::Delete => "delete", Self::Other => "other" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenKind { List, Form, Detail, Dialog, SearchEmpty, #[default] Unknown }
+impl ScreenKind {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::List => "list", Self::Form => "form", Self::Detail => "detail", Self::Dialog => "dialog", Self::SearchEmpty => "search_empty", Self::Unknown => "unknown" }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TapEvidence { pub x: f32, pub y: f32, pub label: String }
+#[derive(Clone, Debug, Default)]
+pub struct ActionEvidence {
+    pub signature: String,
+    pub kind: String,
+    pub typed: Vec<String>,
+    pub taps: Vec<TapEvidence>,
+}
+
+pub fn normalize_words(value: &str) -> String {
+    value.chars().map(|c| if c.is_alphanumeric() { c.to_lowercase().next().unwrap_or(c) } else { ' ' })
+        .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn has_phrase(normalized: &str, phrase: &str) -> bool {
+    let p = normalize_words(phrase);
+    !p.is_empty() && format!(" {normalized} ").contains(&format!(" {p} "))
+}
+fn has_any(normalized: &str, phrases: &[&str]) -> bool { phrases.iter().any(|p| has_phrase(normalized, p)) }
+
+/// Run-unique test record name, e.g. TinyTest-K7QX2. Deterministic in the
+/// seed so tests are stable; the caller seeds it once per run and persists
+/// it across the app-launch re-exec.
+pub fn unique_record_name(seed: u128) -> String {
+    let mut h = seed ^ 0x9e3779b97f4a7c15u128;
+    let alphabet = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let mut suffix = String::new();
+    for _ in 0..5 {
+        h ^= h << 13; h ^= h >> 7; h ^= h << 17;
+        suffix.push(alphabet[(h % alphabet.len() as u128) as usize] as char);
+    }
+    format!("TinyTest-{suffix}")
+}
+
+pub fn classify_screen(text: &str) -> ScreenKind {
+    let t = normalize_words(text);
+    if t.is_empty() { return ScreenKind::Unknown; }
+    if has_any(&t, &["are you sure", "confirm delete", "delete this", "confirm removal"])
+        || (has_phrase(&t, "cancel") && has_any(&t, &["delete", "remove", "confirm"])) {
+        return ScreenKind::Dialog;
+    }
+    if has_any(&t, &["no matching", "no results", "not found", "no contacts", "no items", "no records", "nothing found"]) {
+        return ScreenKind::SearchEmpty;
+    }
+    let fields = ["first name", "last name", "email", "phone", "address", "name", "title", "description", "notes", "city", "company"]
+        .iter().filter(|f| has_phrase(&t, f)).count();
+    let form_title = has_any(&t, &["create contact", "add contact", "edit contact", "new contact",
+        "create record", "add record", "edit record", "new record",
+        "create item", "add item", "edit item", "new item", "add new", "create new"]);
+    let save_button = has_any(&t, &["save", "create", "update", "submit"]);
+    // A list search placeholder ("Search by name email phone city") contains
+    // field words; search + new/add entry with no form title is a list.
+    if has_phrase(&t, "search") && has_any(&t, &["new", "add"]) && !form_title {
+        return ScreenKind::List;
+    }
+    if form_title && fields >= 1 || fields >= 3 || save_button && fields >= 2 {
+        return ScreenKind::Form;
+    }
+    let has_edit = has_phrase(&t, "edit");
+    let has_delete = has_any(&t, &["delete", "remove"]);
+    if has_edit && has_delete || has_any(&t, &["details", "detail"]) && (has_edit || has_delete) {
+        return ScreenKind::Detail;
+    }
+    let has_search = has_phrase(&t, "search");
+    let has_entry = has_any(&t, &["new", "add", "create"]);
+    let has_heading = has_any(&t, &["contacts", "items", "records", "list", "all"]);
+    if has_search && has_entry || has_heading && has_entry || has_search && has_heading {
+        return ScreenKind::List;
+    }
+    if has_edit || has_delete { return ScreenKind::Detail; }
+    ScreenKind::Unknown
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TapRole { Entry, Save, Delete, Confirm, Record, Other }
+
+#[derive(Clone, Debug)]
+pub struct TaskVerifier {
+    pub record_name: String,
+    pub kind: CrudKind,
+    pub typed_all: Vec<String>,
+    pub typed_task: Vec<String>,
+    pub save_tapped: bool,
+    pub save_label: String,
+    pub entry_taps: usize,
+    pub delete_tapped: bool,
+    pub confirm_tapped: bool,
+    pub search_typed: bool,
+    pub record_tapped: bool,
+    pub edited_value: Option<String>,
+    pub blocked_repeats: usize,
+    pub last_screen: ScreenKind,
+    screen_history: Vec<ScreenKind>,
+    action_history: Vec<String>,
+    last_fingerprint: String,
+}
+
+impl TaskVerifier {
+    pub fn new(record_name: impl Into<String>) -> Self {
+        Self {
+            record_name: record_name.into(), kind: CrudKind::Other,
+            typed_all: vec![], typed_task: vec![], save_tapped: false, save_label: String::new(),
+            entry_taps: 0, delete_tapped: false, confirm_tapped: false, search_typed: false,
+            record_tapped: false, edited_value: None, blocked_repeats: 0,
+            last_screen: ScreenKind::Unknown, screen_history: vec![], action_history: vec![],
+            last_fingerprint: String::new(),
+        }
+    }
+    /// Start a new task: per-task flags reset, record identity and every
+    /// typed value from earlier tasks are kept as cross-task evidence.
+    pub fn reset_for_task(&mut self, kind: CrudKind) {
+        self.kind = kind;
+        self.typed_task.clear();
+        self.save_tapped = false;
+        self.save_label.clear();
+        self.entry_taps = 0;
+        self.delete_tapped = false;
+        self.confirm_tapped = false;
+        self.search_typed = false;
+        self.record_tapped = false;
+        self.blocked_repeats = 0;
+        self.action_history.clear();
+        if kind != CrudKind::Update { self.edited_value = None; }
+    }
+    fn record_norm(&self) -> String { normalize_words(&self.record_name) }
+    fn typed_unique(&self) -> Option<String> {
+        self.typed_all.iter().chain(self.typed_task.iter())
+            .find(|v| { let n = normalize_words(v); n.contains(&self.record_norm()) || n.contains("tinytest") })
+            .cloned()
+    }
+    pub fn record_visible(&self, normalized_text: &str) -> bool {
+        has_phrase(normalized_text, &self.record_name) || has_phrase(normalized_text, "tinytest")
+    }
+    fn edited_visible(&self, normalized_text: &str) -> bool {
+        if let Some(v) = &self.edited_value {
+            if has_phrase(normalized_text, v) { return true; }
+        }
+        has_phrase(normalized_text, &format!("{} Edited", self.record_name))
+            || has_phrase(normalized_text, "tinytest edited")
+            || (has_phrase(normalized_text, "tinytest") && has_phrase(normalized_text, "edited"))
+    }
+    fn tap_role(&self, label: &str, screen: ScreenKind) -> TapRole {
+        let l = normalize_words(label);
+        if l.is_empty() { return TapRole::Other; }
+        if self.record_visible(&l) { return TapRole::Record; }
+        let entry = has_any(&l, &["new", "add", "create new", "add new", "new contact", "new record", "new item"])
+            && !has_any(&l, &["create contact", "add contact", "create record", "add record", "create item", "add item", "save"]);
+        if screen == ScreenKind::Dialog && has_any(&l, &["delete", "remove", "confirm", "yes", "ok"]) {
+            return TapRole::Confirm;
+        }
+        if has_any(&l, &["delete", "remove", "trash"]) {
+            return if self.delete_tapped && screen == ScreenKind::Dialog { TapRole::Confirm } else { TapRole::Delete };
+        }
+        if screen == ScreenKind::Form && has_any(&l, &["save", "create", "update", "submit", "done", "add contact", "create contact", "add record", "create record", "add item", "create item"]) {
+            return TapRole::Save;
+        }
+        if entry && screen != ScreenKind::Form { return TapRole::Entry; }
+        if has_any(&l, &["save", "submit"]) { return TapRole::Save; }
+        TapRole::Other
+    }
+    /// Record an action that was actually executed, against the screen it
+    /// was executed on. Returns human-readable evidence notes for logs.
+    pub fn record_action(&mut self, action: &ActionEvidence, screen_text: &str, screen_height: f32, fingerprint: &str) -> Vec<String> {
+        let screen = classify_screen(screen_text);
+        let mut notes = Vec::new();
+        for value in &action.typed {
+            if !value.trim().is_empty() {
+                self.typed_all.push(value.clone());
+                self.typed_task.push(value.clone());
+                notes.push(format!("typed={value:?}"));
+                let n = normalize_words(value);
+                if self.kind == CrudKind::Read && (n.contains(&self.record_norm()) || n.contains("tinytest")) {
+                    self.search_typed = true;
+                    notes.push("search_typed=true".into());
+                }
+                if self.kind == CrudKind::Update && n.contains("edited") {
+                    self.edited_value = Some(value.clone());
+                    notes.push(format!("edited_value={value:?}"));
+                }
+            }
+        }
+        for tap in &action.taps {
+            match self.tap_role(&tap.label, screen) {
+                TapRole::Entry => { self.entry_taps += 1; notes.push(format!("entry_tap={:?} count={}", tap.label, self.entry_taps)); }
+                TapRole::Save => {
+                    self.save_tapped = true;
+                    self.save_label = if tap.label.trim().is_empty() { "save".into() } else { tap.label.clone() };
+                    notes.push(format!("save_tapped=true label={:?}", self.save_label));
+                }
+                TapRole::Delete => { self.delete_tapped = true; notes.push(format!("delete_tapped=true label={:?}", tap.label)); }
+                TapRole::Confirm => { self.confirm_tapped = true; self.delete_tapped = true; notes.push(format!("confirm_tapped=true label={:?}", tap.label)); }
+                TapRole::Record => { self.record_tapped = true; notes.push(format!("record_tapped=true label={:?}", tap.label)); }
+                TapRole::Other => {
+                    // Bottom primary button on a filled form is the save /
+                    // create button even when OCR missed its label.
+                    if screen == ScreenKind::Form && screen_height > 0. && tap.y >= screen_height * 0.86
+                        && (!self.typed_task.is_empty() || self.typed_unique().is_some()) {
+                        self.save_tapped = true;
+                        self.save_label = format!("bottom primary button at {},{}", tap.x as i32, tap.y as i32);
+                        notes.push(format!("save_tapped=true inferred {}", self.save_label));
+                    }
+                }
+            }
+        }
+        self.action_history.push(format!("{}|{}", fingerprint, action.signature));
+        notes
+    }
+    fn cycle_list_form_list(&self) -> bool {
+        let h = &self.screen_history;
+        h.windows(3).any(|w| w == [ScreenKind::List, ScreenKind::Form, ScreenKind::List])
+    }
+    /// Loop breaker, checked before executing a proposed action.
+    pub fn check_action(&self, action: &ActionEvidence, screen_text: &str, fingerprint: &str) -> Option<String> {
+        if self.kind == CrudKind::Other { return None; }
+        let screen = classify_screen(screen_text);
+        for tap in &action.taps {
+            if self.tap_role(&tap.label, screen) == TapRole::Entry {
+                if self.kind == CrudKind::Create && (self.save_tapped || self.typed_unique().is_some() && self.entry_taps >= 1 || self.cycle_list_form_list()) {
+                    return Some(format!(
+                        "blocked repeated {:?} entry tap in create task: already typed {:?}, save_tapped={}, entry_taps={}, screen={}; do not create another record, verify the created record instead",
+                        tap.label, self.typed_unique().unwrap_or_default(), self.save_tapped, self.entry_taps, screen.as_str()));
+                }
+                if self.kind != CrudKind::Create && (self.save_tapped || self.delete_tapped) {
+                    return Some(format!(
+                        "blocked repeated {:?} entry tap in {} task after save/delete evidence; finish verifying this task instead of starting a new record",
+                        tap.label, self.kind.as_str()));
+                }
+            }
+        }
+        if action.kind != "wait" && action.kind != "done" {
+            let key = format!("{}|{}", fingerprint, action.signature);
+            let repeats = self.action_history.iter().filter(|a| *a == &key).count();
+            let limit = if action.kind == "type" || !action.typed.is_empty() { 1 } else { 2 };
+            if repeats >= limit {
+                return Some(format!(
+                    "blocked repeated {} on same {} screen (fingerprint {}): already executed {repeats} time(s) in this {} task; choose a different action or done with evidence",
+                    action.signature, screen.as_str(), &fingerprint[..8.min(fingerprint.len())], self.kind.as_str()));
+            }
+        }
+        None
+    }
+    /// Evaluate the freshly captured screen. Some(evidence) means the task
+    /// is deterministically complete and must advance without an LLM done.
+    pub fn evaluate(&mut self, screen_text: &str, fingerprint: &str) -> Option<String> {
+        let screen = classify_screen(screen_text);
+        if fingerprint != self.last_fingerprint {
+            self.last_fingerprint = fingerprint.to_string();
+            if self.screen_history.last() != Some(&screen) { self.screen_history.push(screen); }
+        }
+        self.last_screen = screen;
+        let t = normalize_words(screen_text);
+        let record_visible = self.record_visible(&t);
+        match self.kind {
+            CrudKind::Create => {
+                let typed = self.typed_unique()?;
+                if !self.save_tapped { return None; }
+                let success = has_any(&t, &["created", "saved successfully", "added successfully", "contact created", "record created"]);
+                if success || screen == ScreenKind::List || screen == ScreenKind::Detail
+                    || record_visible && screen != ScreenKind::Form {
+                    return Some(format!(
+                        "create evidence typed={typed:?} save_tapped=true save_label={:?} screen={} record_visible={record_visible} success_text={success}",
+                        self.save_label, screen.as_str()));
+                }
+                None
+            }
+            CrudKind::Read => {
+                if !record_visible { return None; }
+                let detail_fields = has_any(&t, &["email", "phone", "address", "city"]) || self.typed_all.iter().any(|v| v.contains('@') && has_phrase(&t, v));
+                if screen == ScreenKind::Detail
+                    || self.record_tapped && screen != ScreenKind::Form
+                    || self.search_typed && detail_fields {
+                    return Some(format!(
+                        "read evidence record={:?} record_visible=true screen={} record_tapped={} search_typed={} detail_fields={detail_fields}",
+                        self.record_name, screen.as_str(), self.record_tapped, self.search_typed));
+                }
+                None
+            }
+            CrudKind::Update => {
+                let edited = self.edited_value.clone()
+                    .or_else(|| self.typed_task.iter().find(|v| normalize_words(v).contains("edited")).cloned())?;
+                if !self.save_tapped { return None; }
+                let success = has_any(&t, &["updated", "saved successfully", "edited successfully", "changes saved"]);
+                let edited_visible = self.edited_visible(&t);
+                if success || edited_visible && matches!(screen, ScreenKind::List | ScreenKind::Detail)
+                    || screen == ScreenKind::Detail && record_visible {
+                    return Some(format!(
+                        "update evidence edited={edited:?} save_tapped=true save_label={:?} screen={} edited_visible={edited_visible} success_text={success}",
+                        self.save_label, screen.as_str()));
+                }
+                None
+            }
+            CrudKind::Delete => {
+                if !self.delete_tapped { return None; }
+                let success = has_any(&t, &["deleted", "removed successfully", "contact deleted", "record deleted"]);
+                let absent = !record_visible;
+                if success || screen == ScreenKind::SearchEmpty && absent
+                    || screen == ScreenKind::List && absent {
+                    return Some(format!(
+                        "delete evidence record={:?} delete_tapped=true confirm_tapped={} screen={} record_visible={record_visible} success_text={success}",
+                        self.record_name, self.confirm_tapped, screen.as_str()));
+                }
+                None
+            }
+            CrudKind::Other => None,
+        }
+    }
+    /// Serialize evidence so it survives the app-launch process re-exec.
+    pub fn encode_state(&self) -> String {
+        let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let list = |items: &[String]| hex(&items.join("\n"));
+        format!("kind={}\ntyped_all={}\ntyped_task={}\nsave_tapped={}\nsave_label={}\nentry_taps={}\ndelete_tapped={}\nconfirm_tapped={}\nsearch_typed={}\nrecord_tapped={}\nedited_value={}\nblocked_repeats={}\nscreen_history={}\naction_history={}\nlast_fingerprint={}\n",
+            self.kind.as_str(), list(&self.typed_all), list(&self.typed_task),
+            self.save_tapped as u8, hex(&self.save_label), self.entry_taps,
+            self.delete_tapped as u8, self.confirm_tapped as u8, self.search_typed as u8,
+            self.record_tapped as u8, hex(self.edited_value.as_deref().unwrap_or("")),
+            self.blocked_repeats,
+            self.screen_history.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","),
+            list(&self.action_history), self.last_fingerprint)
+    }
+    pub fn decode_state(record_name: &str, text: &str) -> Self {
+        let mut v = Self::new(record_name);
+        let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|x| x.trim().to_string());
+        let unhex = |s: &str| -> String {
+            let bytes: Vec<u8> = (0..s.len().saturating_sub(1)).step_by(2)
+                .filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let list = |k: &str| -> Vec<String> {
+            let raw = get(k).map(|s| unhex(&s)).unwrap_or_default();
+            if raw.is_empty() { vec![] } else { raw.split('\n').map(|x| x.to_string()).collect() }
+        };
+        let flag = |k: &str| get(k).is_some_and(|x| x == "1");
+        v.kind = match get("kind").as_deref() {
+            Some("create") => CrudKind::Create, Some("read") => CrudKind::Read,
+            Some("update") => CrudKind::Update, Some("delete") => CrudKind::Delete,
+            _ => CrudKind::Other,
+        };
+        v.typed_all = list("typed_all");
+        v.typed_task = list("typed_task");
+        v.save_tapped = flag("save_tapped");
+        v.save_label = get("save_label").map(|s| unhex(&s)).unwrap_or_default();
+        v.entry_taps = get("entry_taps").and_then(|x| x.parse().ok()).unwrap_or(0);
+        v.delete_tapped = flag("delete_tapped");
+        v.confirm_tapped = flag("confirm_tapped");
+        v.search_typed = flag("search_typed");
+        v.record_tapped = flag("record_tapped");
+        let edited = get("edited_value").map(|s| unhex(&s)).unwrap_or_default();
+        v.edited_value = (!edited.is_empty()).then_some(edited);
+        v.blocked_repeats = get("blocked_repeats").and_then(|x| x.parse().ok()).unwrap_or(0);
+        v.screen_history = get("screen_history").unwrap_or_default().split(',')
+            .filter_map(|s| match s { "list" => Some(ScreenKind::List), "form" => Some(ScreenKind::Form),
+                "detail" => Some(ScreenKind::Detail), "dialog" => Some(ScreenKind::Dialog),
+                "search_empty" => Some(ScreenKind::SearchEmpty), _ => None }).collect();
+        v.last_screen = v.screen_history.last().copied().unwrap_or_default();
+        v.action_history = list("action_history");
+        v.last_fingerprint = get("last_fingerprint").unwrap_or_default();
+        v
+    }
+    /// State summary injected into the prompt so the model knows what is
+    /// already done and what it must not repeat.
+    pub fn state_summary(&self, screen_text: &str) -> String {
+        if self.kind == CrudKind::Other { return String::new(); }
+        let screen = classify_screen(screen_text);
+        let t = normalize_words(screen_text);
+        let mut done: Vec<String> = Vec::new();
+        if let Some(v) = self.typed_unique() { done.push(format!("already typed unique record {v:?}")); }
+        if !self.typed_task.is_empty() { done.push(format!("typed this task: {:?}", self.typed_task)); }
+        if self.entry_taps > 0 { done.push(format!("already tapped new/add entry {} time(s)", self.entry_taps)); }
+        if self.save_tapped { done.push(format!("already tapped save/create ({:?})", self.save_label)); }
+        if self.search_typed { done.push("already searched for the record".into()); }
+        if self.record_tapped { done.push("already tapped the record".into()); }
+        if self.delete_tapped { done.push("already tapped delete".into()); }
+        if self.confirm_tapped { done.push("already confirmed delete".into()); }
+        let next = match self.kind {
+            CrudKind::Create if self.save_tapped => "next expected: verify created record on list/detail or done with evidence; do NOT tap NEW/add/create entry again",
+            CrudKind::Create if self.typed_unique().is_some() => "next expected: tap save/create once, then verify; do not retype the record or tap NEW again",
+            CrudKind::Create => "next expected: tap NEW/add once, fill the form with the exact unique record name, tap save/create",
+            CrudKind::Read => "next expected: search/open the exact record and verify its details; do not create a new record",
+            CrudKind::Update if self.save_tapped => "next expected: verify the edited value on list/detail or done with evidence; do not edit or save again",
+            CrudKind::Update => "next expected: open the record, edit the name to the Edited value, tap save once",
+            CrudKind::Delete if self.confirm_tapped => "next expected: verify the record is gone (search/list/no matching) or done with evidence; do not delete another record",
+            CrudKind::Delete if self.delete_tapped => "next expected: confirm the delete dialog if shown, then verify the record is gone",
+            CrudKind::Delete => "next expected: open the Edited record, tap delete, confirm any dialog, verify it is gone",
+            CrudKind::Other => "",
+        };
+        format!(
+            "Task verifier state ({}): record={:?} screen={} record_visible={} completed=[{}]. Forbidden repeats: do not repeat a completed substep or the same action on the same screen. {next}.",
+            self.kind.as_str(), self.record_name, screen.as_str(), self.record_visible(&t),
+            if done.is_empty() { "none yet".into() } else { done.join("; ") })
     }
 }
 
@@ -687,5 +1112,113 @@ mod tests {
         assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 3, false).is_err());
         assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 3, true).is_ok());
         assert!(t[4].validate_done("Deleted TinyTest; it is gone from the list", 2, false).is_ok());
+    }    fn tap(label: &str, x: f32, y: f32) -> ActionEvidence {
+        ActionEvidence { signature: format!("tap:{label}"), kind: "tap".into(), typed: vec![],
+            taps: vec![TapEvidence { x, y, label: label.into() }] }
+    }
+    fn batch_form(name: &str) -> ActionEvidence {
+        ActionEvidence { signature: format!("batch:type:{name}"), kind: "batch".into(),
+            typed: vec![name.into(), "Tester".into(), "tinytest@example.com".into()], taps: vec![] }
+    }
+    const LIST: &str = "CONTACTS Search by name email phone city + NEW Charlotte Lopez";
+    const FORM: &str = "Create Contact First name Last name Email Phone City CREATE CONTACT";
+    #[test] fn verifier_create_advances_on_list_and_blocks_repeat_new() {
+        // Exact user loop: detail -> back -> form filled -> CREATE tapped ->
+        // list with +NEW -> model taps NEW again instead of advancing.
+        let mut v = TaskVerifier::new("TinyTest-K7QX2");
+        v.reset_for_task(CrudKind::Create);
+        assert!(v.evaluate(LIST, "fp-list").is_none(), "no evidence yet");
+        v.record_action(&tap("+ NEW", 635., 110.), LIST, 1280., "fp-list");
+        assert_eq!(v.entry_taps, 1);
+        assert!(v.evaluate(FORM, "fp-form").is_none());
+        v.record_action(&batch_form("TinyTest-K7QX2"), FORM, 1280., "fp-form");
+        assert!(v.evaluate(FORM, "fp-form2").is_none(), "typed but not saved");
+        v.record_action(&tap("CREATE CONTACT", 360., 1240.), FORM, 1280., "fp-form2");
+        assert!(v.save_tapped);
+        let evidence = v.evaluate(LIST, "fp-list2").expect("create must advance on returned list");
+        assert!(evidence.contains("typed=\"TinyTest-K7QX2\""), "{evidence}");
+        assert!(evidence.contains("save_tapped=true"), "{evidence}");
+        assert!(evidence.contains("screen=list"), "{evidence}");
+        // Even if evaluation were missed, tapping NEW again is blocked.
+        let blocked = v.check_action(&tap("+ NEW", 635., 110.), LIST, "fp-list2")
+            .expect("repeat NEW must be blocked");
+        assert!(blocked.contains("blocked repeated"), "{blocked}");
+        assert!(v.state_summary(LIST).contains("do NOT tap NEW"));
+    }
+    #[test] fn verifier_create_ambiguous_does_not_advance() {
+        let mut v = TaskVerifier::new("TinyTest-ABC12");
+        v.reset_for_task(CrudKind::Create);
+        v.record_action(&batch_form("TinyTest-ABC12"), FORM, 1280., "fp-form");
+        // Still on form, validation error: no advance.
+        assert!(v.evaluate("Create Contact First name Email is required CREATE CONTACT", "fp-err").is_none());
+        // Save tapped but destination unknown: no advance.
+        v.record_action(&tap("CREATE CONTACT", 360., 1240.), FORM, 1280., "fp-form");
+        assert!(v.evaluate("Please wait", "fp-wait").is_none());
+        // Success text advances even without list classification.
+        assert!(v.evaluate("Contact created successfully", "fp-ok").is_some());
+    }
+    #[test] fn verifier_read_update_delete_transitions() {
+        let mut v = TaskVerifier::new("TinyTest-K7QX2");
+        v.typed_all.push("TinyTest-K7QX2".into());
+        v.reset_for_task(CrudKind::Read);
+        assert!(v.evaluate(LIST, "fp1").is_none(), "record not visible/opened yet");
+        let detail = "TinyTest-K7QX2 Tester tinytest@example.com Phone City Edit Delete";
+        let ev = v.evaluate(detail, "fp2").expect("detail with record completes read");
+        assert!(ev.contains("read evidence"), "{ev}");
+        v.reset_for_task(CrudKind::Update);
+        v.record_action(&ActionEvidence { signature: "type:edited".into(), kind: "type".into(),
+            typed: vec!["TinyTest-K7QX2 Edited".into()], taps: vec![] },
+            "Edit Contact First name Last name Email SAVE", 1280., "fp3");
+        assert!(v.evaluate("Edit Contact First name TinyTest-K7QX2 Edited SAVE", "fp4").is_none(),
+            "edited but not saved");
+        v.record_action(&tap("SAVE", 360., 1240.), "Edit Contact First name Email SAVE", 1280., "fp4");
+        let ev = v.evaluate("CONTACTS Search NEW TinyTest-K7QX2 Edited", "fp5")
+            .expect("edited value on list completes update");
+        assert!(ev.contains("update evidence"), "{ev}");
+        v.reset_for_task(CrudKind::Delete);
+        v.record_action(&tap("Delete", 600., 200.), detail, 1280., "fp6");
+        assert!(v.evaluate("Delete this contact? Cancel Delete", "fp7").is_none(),
+            "dialog alone does not complete delete");
+        v.record_action(&tap("Delete", 520., 770.), "Delete this contact? Cancel Delete", 1280., "fp7");
+        assert!(v.confirm_tapped);
+        let ev = v.evaluate("CONTACTS Search by name + NEW Charlotte Lopez", "fp8")
+            .expect("list without record completes delete");
+        assert!(ev.contains("delete evidence"), "{ev}");
+        assert!(ev.contains("confirm_tapped=true"), "{ev}");
+    }
+    #[test] fn verifier_loop_breaker_same_action_and_cycle() {
+        let mut v = TaskVerifier::new("TinyTest-K7QX2");
+        v.reset_for_task(CrudKind::Create);
+        let type_action = ActionEvidence { signature: "type:tinytest k7qx2".into(), kind: "type".into(),
+            typed: vec!["TinyTest-K7QX2".into()], taps: vec![] };
+        v.record_action(&type_action, FORM, 1280., "fp-form");
+        assert!(v.check_action(&type_action, FORM, "fp-form").is_some(),
+            "same type on same screen blocked");
+        // list->form->list cycle, then entry tap again: blocked.
+        let mut v = TaskVerifier::new("TinyTest-K7QX2");
+        v.reset_for_task(CrudKind::Create);
+        v.evaluate(LIST, "a"); v.evaluate(FORM, "b"); v.evaluate(LIST, "c");
+        v.record_action(&batch_form("TinyTest-K7QX2"), FORM, 1280., "b");
+        assert!(v.check_action(&tap("+ NEW", 635., 110.), LIST, "c").is_some());
+    }
+    #[test] fn unique_record_name_is_run_unique_and_in_task_titles() {
+        let a = unique_record_name(12345);
+        let b = unique_record_name(67890);
+        assert!(a.starts_with("TinyTest-") && a.len() == 14, "{a}");
+        assert_ne!(a, b);
+        assert_eq!(a, unique_record_name(12345), "deterministic in seed");
+        let t = Task::from_goal_with_record("Open the Contacts manager App and test the CRUD operations plz", &a);
+        assert!(t[1].title.contains(&a), "{}", t[1].title);
+        assert!(t[3].title.contains(&format!("{a} Edited")), "{}", t[3].title);
+        // Legacy TinyTest evidence is still accepted.
+        let mut v = TaskVerifier::new(&a);
+        v.reset_for_task(CrudKind::Create);
+        v.record_action(&batch_form("TinyTest"), FORM, 1280., "fp");
+        v.record_action(&tap("CREATE CONTACT", 360., 1240.), FORM, 1280., "fp");
+        assert!(v.evaluate(LIST, "fp2").is_some());
+        // State round-trips across the app-launch re-exec.
+        let restored = TaskVerifier::decode_state(&a, &v.encode_state());
+        assert!(restored.save_tapped && restored.typed_all.iter().any(|x| x == "TinyTest"));
     }
 }
+
