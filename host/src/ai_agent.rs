@@ -182,6 +182,27 @@ impl ExploreMemoryLoad {
     }
 }
 
+fn app_label_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() > 1 && !matches!(*t, "the" | "app" | "application" | "open" | "launch" | "start"))
+        .map(|t| t.to_string()).collect()
+}
+/// Score a remembered app candidate against an "open X" label. Exact
+/// app_label wins; title/labels only support it, so a Contacts page inside
+/// another app cannot outrank the app actually named Contacts manager.
+pub fn score_app_candidate(query: &str, app_label: &str, title: &str, labels: &str) -> f32 {
+    let q = app_label_tokens(query);
+    if q.is_empty() { return 0.; }
+    let label = app_label_tokens(app_label);
+    if label == q { return 1.; }
+    let overlap = |tokens: &[String]| q.iter().filter(|t| tokens.iter().any(|x| x == *t || x.starts_with(t.as_str()) || t.starts_with(x.as_str()))).count() as f32 / q.len() as f32;
+    let mut score = overlap(&label) * 0.85;
+    if !label.is_empty() && q.iter().all(|t| label.iter().any(|x| x.starts_with(t.as_str()))) { score = score.max(0.9); }
+    score = score.max(overlap(&app_label_tokens(title)) * 0.45);
+    score = score.max(overlap(&app_label_tokens(labels)) * 0.35);
+    score
+}
+
 pub struct Memory {
     pub path: Option<String>,
     pub db_path: Option<String>,
@@ -371,6 +392,34 @@ impl Memory {
         load.screens = screens;
         load.edges = edges;
         load
+    }
+    /// Infer a package from persistent app memory by app label, so an
+    /// "Open the Contacts manager App" goal can launch deterministically
+    /// without --ai-package and without asking the LLM to tap the launcher.
+    pub fn package_for_app_label(&self, query: &str) -> Option<(String, String, f32)> {
+        let (Some(rt), Some(conn)) = (&self.rt, &self.conn) else { return None };
+        let rows: Vec<(String, String, String, String)> = rt.block_on(async {
+            let mut out = Vec::new();
+            if let Ok(mut rows) = conn.query(
+                "SELECT package,COALESCE(app_label,''),COALESCE(title,''),COALESCE(labels,'') FROM app_screens WHERE external=0 UNION ALL SELECT COALESCE(package,''),COALESCE(app_label,''),'','' FROM app_runs WHERE COALESCE(package,'')<>''",
+                (),
+            ).await {
+                while let Ok(Some(row)) = rows.next().await {
+                    let t = |i: i32| row.get::<String>(i).unwrap_or_default();
+                    out.push((t(0), t(1), t(2), t(3)));
+                }
+            }
+            out
+        });
+        let mut best: Option<(String, String, f32)> = None;
+        for (package, app_label, title, labels) in rows {
+            if package.is_empty() || package == "id.tinydroid.home" { continue; }
+            let score = score_app_candidate(query, &app_label, &title, &labels);
+            if score >= 0.6 && best.as_ref().is_none_or(|(_, _, b)| score > *b) {
+                best = Some((package, app_label, score));
+            }
+        }
+        best
     }
     /// Upsert one page: this page is known, this much of it is done.
     pub fn record_app_screen(&mut self, run_id: &str, screen: &AppScreenMemory) {
@@ -602,6 +651,12 @@ mod tests {
         assert!(score > 0.5, "vector score {score}");
         assert_eq!(found.template_key, "tpl-list");
         assert!(m.load_explore_memory("com.other.app").screens.is_empty());
+        let (package, label, score) = m.package_for_app_label("Contacts manager").unwrap();
+        assert_eq!(package, "com.example.contacts_manager");
+        assert_eq!(label, "Contacts manager");
+        assert!(score >= 0.99, "score {score}");
+        assert!(m.package_for_app_label("Calculator").is_none());
+        assert!(score_app_candidate("Contacts manager", "Files", "CONTACTS", "NEW") < 0.6);
         drop(m);
         let _ = std::fs::remove_dir_all(&dir);
     }

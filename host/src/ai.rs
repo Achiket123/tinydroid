@@ -23,6 +23,8 @@ pub struct Config {
     pub model: String,
     pub max_steps: usize,
     pub timeout_secs: u64,
+    pub llm_timeout_secs: u64,
+    pub llm_retries: usize,
     pub settle_secs: u64,
     pub save: Option<String>,
     pub replay: Option<String>,
@@ -641,6 +643,60 @@ fn pace_delay(since_last: Duration, min_interval: Duration) -> Duration {
     min_interval.saturating_sub(since_last)
 }
 
+/// App label from an open/launch task, e.g. "Open the Contacts manager
+/// App" -> "Contacts manager". None for non-open tasks.
+fn open_app_label(task: &str) -> Option<String> {
+    let lower = task.trim().to_lowercase();
+    let rest = ["open ", "launch ", "start "].iter().find_map(|v| lower.strip_prefix(v))?;
+    let mut label = rest.trim().trim_end_matches(['.', '!', '?']).trim().to_string();
+    for prefix in ["the ", "a ", "an "] { if let Some(x) = label.strip_prefix(prefix) { label = x.to_string(); } }
+    for suffix in [" app", " application"] { if let Some(x) = label.strip_suffix(suffix) { label = x.trim().to_string(); } }
+    // Cut trailing instructions: "open x and test crud" keeps only x.
+    for cut in [" and test", " and check", " and verify", " then "] {
+        if let Some(pos) = label.find(cut) { label.truncate(pos); }
+    }
+    let label = label.trim().to_string();
+    (!label.is_empty() && label.split_whitespace().count() <= 5).then_some(label)
+}
+fn selector_label_score(query: &str, candidate: &str) -> f32 {
+    let q: Vec<String> = query.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|t| t.len() > 1).map(|t| t.into()).collect();
+    let c: Vec<String> = candidate.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|t| !t.is_empty()).map(|t| t.into()).collect();
+    if q.is_empty() || c.is_empty() { return 0.; }
+    let hits = q.iter().filter(|t| c.iter().any(|x| x == *t || x.starts_with(t.as_str()) || t.starts_with(x.as_str()))).count();
+    hits as f32 / q.len() as f32
+}
+/// Deterministic launcher tap from tree bounds or OCR word boxes. This is
+/// the fallback when no package is known: matching a visible app label is
+/// not a judgement call and must not wait on the LLM.
+fn deterministic_open_selector(tree: &str, ocr: Option<&ai_ocr::OcrResult>, label: &str) -> Option<(i32, i32, String)> {
+    let mut best: Option<(f32, i32, i32, String)> = None;
+    for line in tree.lines() {
+        let f: Vec<&str> = line.splitn(8, '\t').collect();
+        if f.len() != 8 { continue; }
+        let candidate = f[7].trim();
+        let score = selector_label_score(label, candidate);
+        if score < 0.6 { continue; }
+        let nums: Vec<i32> = f[1..5].iter().filter_map(|v| v.parse().ok()).collect();
+        if nums.len() == 4 {
+            let item = (score, (nums[0] + nums[2]) / 2, (nums[1] + nums[3]) / 2, format!("tree label {candidate:?} score {score:.2}"));
+            if best.as_ref().is_none_or(|b| item.0 > b.0) { best = Some(item); }
+        }
+    }
+    if let Some(ocr) = ocr {
+        // Try single words and adjacent word pairs (icon labels wrap).
+        for (i, word) in ocr.words.iter().enumerate() {
+            for candidate in [word.text.clone(), ocr.words.get(i + 1).map(|n| format!("{} {}", word.text, n.text)).unwrap_or_default()] {
+                if candidate.is_empty() { continue; }
+                let score = selector_label_score(label, &candidate);
+                if score < 0.6 { continue; }
+                let item = (score, word.left + word.width / 2, word.top + word.height / 2, format!("OCR label {candidate:?} score {score:.2}"));
+                if best.as_ref().is_none_or(|b| item.0 > b.0) { best = Some(item); }
+            }
+        }
+    }
+    best.map(|(_, x, y, why)| (x, y, why))
+}
+
 /// How long to wait for a first frame after an app launch. Flutter debug
 /// builds can take several seconds before grab() returns anything; the old
 /// 2s budget killed the run right after Open with an empty tree.
@@ -1024,6 +1080,7 @@ struct ResumeState {
     watcher_tree_hash: String,
     watcher_ocr_hash: String,
     ocr_warned: bool,
+    deterministic_open_attempted: bool,
 }
 fn hex_encode(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
@@ -1058,9 +1115,9 @@ impl ResumeState {
     }
     fn encode(&self) -> String {
         let tiles: Vec<u8> = self.watcher_tiles.iter().flat_map(|c| [c.mean, c.edge, c.contrast]).collect();
-        format!("goal_hash={}\nnext_step={}\ntask_idx={}\nexecuted={}\ntask_actions={}\ntask_typed={}\ndone_rejections={}\nparse_failures={}\nelapsed_ms={}\nwatcher_signature={}\nwatcher_tiles={}\nwatcher_tile_hash={}\nwatcher_tree_hash={}\nwatcher_ocr_hash={}\nocr_warned={}\n",
+        format!("goal_hash={}\nnext_step={}\ntask_idx={}\nexecuted={}\ntask_actions={}\ntask_typed={}\ndone_rejections={}\nparse_failures={}\nelapsed_ms={}\nwatcher_signature={}\nwatcher_tiles={}\nwatcher_tile_hash={}\nwatcher_tree_hash={}\nwatcher_ocr_hash={}\nocr_warned={}\ndeterministic_open_attempted={}\n",
             self.goal_hash, self.next_step, self.task_idx, self.executed, self.task_actions, self.task_typed as u8, self.done_rejections, self.parse_failures, self.elapsed_ms,
-            hex_encode(&self.watcher_signature), hex_encode(&tiles), self.watcher_tile_hash, self.watcher_tree_hash, self.watcher_ocr_hash, self.ocr_warned as u8)
+            hex_encode(&self.watcher_signature), hex_encode(&tiles), self.watcher_tile_hash, self.watcher_tree_hash, self.watcher_ocr_hash, self.ocr_warned as u8, self.deterministic_open_attempted as u8)
     }
     fn decode(text: &str) -> Option<Self> {
         let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|v| v.trim().to_string());
@@ -1080,6 +1137,7 @@ impl ResumeState {
             watcher_tree_hash: get("watcher_tree_hash").unwrap_or_default(),
             watcher_ocr_hash: get("watcher_ocr_hash").unwrap_or_default(),
             ocr_warned: get("ocr_warned").is_some_and(|v| v == "1"),
+            deterministic_open_attempted: get("deterministic_open_attempted").is_some_and(|v| v == "1"),
         })
     }
 }
@@ -1244,6 +1302,62 @@ fn ensure_current_ocr(
     Ok(())
 }
 
+fn wait_loading_settled(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config) -> String {
+    let timeout = config.explore.loading_timeout_secs.clamp(5, 60);
+    let started = Instant::now();
+    let mut ocr_warned = false;
+    loop {
+        settle(m, 500, false);
+        let tree = capture_tree(m, settle, view_buffer);
+        let tree_text = tree_fingerprint(&tree).normalized_text;
+        let mut text = tree_text.clone();
+        if tree_text.split_whitespace().count() < 3 && config.ocr_mode != OcrMode::Off {
+            if let Ok(Some(ocr)) = ocr_for_replay(m, settle, view_buffer, &tree, config, &mut ocr_warned) {
+                text = format!("{text} {}", ocr.text);
+            }
+        }
+        if !ai_explore::loading_like(&text) {
+            return format!("loading settled after {:.1}s foreground={:?}", started.elapsed().as_secs_f64(), signal(config).foreground());
+        }
+        if started.elapsed() >= Duration::from_secs(timeout) {
+            return format!("loading still visible after {timeout}s foreground={:?}; continuing to next task capture", signal(config).foreground());
+        }
+        if started.elapsed().as_secs() % 2 == 0 {
+            eprintln!("AI deterministic open: waiting loading {:.0}s/{timeout}s text={:?}", started.elapsed().as_secs_f64(), text.chars().take(120).collect::<String>());
+        }
+    }
+}
+fn launch_package_deterministic(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config, package: &str, label: &str, source: &str, controls: &Controls) -> Result<String, String> {
+    eprintln!("AI deterministic open: label={label:?} package={package} source={source}; launching without LLM");
+    push_event(controls, "thinking", &format!("Deterministic open: launching {label} ({package}) from {source}, no LLM call"));
+    push_event(controls, "tool", &format!("launch package {package}"));
+    let timeout = config.launch_timeout_secs.max(DEFAULT_LAUNCH_TIMEOUT_SECS);
+    let started = Instant::now();
+    let mut last_tell: Option<Instant> = None;
+    let mut tells = 0u32;
+    loop {
+        let sig = signal(config);
+        if ai_explore::foreground_is_target(&sig.foreground(), package) || ai_explore::foreground_is_target(&sig.drawn_activity, package) {
+            eprintln!("AI deterministic open: {package} foreground {}", sig.diagnostics());
+            break;
+        }
+        if started.elapsed() >= Duration::from_secs(timeout) {
+            return Err(format!("AI deterministic open failed: {package} never became foreground within {timeout}s ({})", sig.diagnostics()));
+        }
+        if last_tell.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+            tells += 1; last_tell = Some(Instant::now());
+            eprintln!("AI deterministic open: launching package {package} tell {tells} {}", sig.diagnostics());
+            m.tell("Ltinydroid/Look;", "app(Ljava/lang/String;)V", package);
+        }
+        settle(m, 500, false);
+    }
+    let loading = wait_loading_settled(m, settle, view_buffer, config);
+    let evidence = format!("Opened {label} deterministically: package {package} foreground {:?}; {loading}", signal(config).foreground());
+    eprintln!("AI deterministic open done: {evidence}");
+    push_event(controls, "tool", &evidence);
+    Ok(evidence)
+}
+
 pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: Rc<RefCell<String>>) -> Result<(), String> {
     if goal.is_empty() { return Err("ai requires a goal".into()); }
     let controls = config.controls.clone();
@@ -1342,7 +1456,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     }
     let start = Instant::now() - Duration::from_millis(resumed.as_ref().map(|st| st.elapsed_ms).unwrap_or(0));
     let timeout = Duration::from_secs(config.timeout_secs.clamp(30, 1800));
-    eprintln!("AI run: goal={goal:?} model={} endpoint={} vision={} max_steps={} timeout={}s settle={}s pacing={} screenshot<={}px/q{}/{}KB watcher={} ocr={}({},{}) key={} ({})", config.model, config.endpoint, config.vision, config.max_steps, timeout.as_secs(), config.settle_secs, if config.unlimited_tokens { "off (unlimited tokens)".to_string() } else { format!("{}s", min_llm_interval(config).as_secs()) }, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes / 1024, if config.watcher_enabled { format!("{}fps/threshold{:.2}%/stable{}ms/max{}ms", config.watcher_fps, config.watcher_threshold_pct, config.watcher_stable_ms, config.watcher_max_wait_ms) } else { "off".into() }, config.ocr_mode.as_str(), config.ocr_command, config.ocr_language, if api_key.is_some() { "present" } else { "missing" }, config.api_key_env);
+    eprintln!("AI run: goal={goal:?} model={} endpoint={} vision={} max_steps={} timeout={}s llm_budget={}s/{}attempts settle={}s pacing={} screenshot<={}px/q{}/{}KB watcher={} ocr={}({},{}) key={} ({})", config.model, config.endpoint, config.vision, config.max_steps, timeout.as_secs(), config.llm_timeout_secs, config.llm_retries, config.settle_secs, if config.unlimited_tokens { "off (unlimited tokens)".to_string() } else { format!("{}s", min_llm_interval(config).as_secs()) }, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes / 1024, if config.watcher_enabled { format!("{}fps/threshold{:.2}%/stable{}ms/max{}ms", config.watcher_fps, config.watcher_threshold_pct, config.watcher_stable_ms, config.watcher_max_wait_ms) } else { "off".into() }, config.ocr_mode.as_str(), config.ocr_command, config.ocr_language, if api_key.is_some() { "present" } else { "missing" }, config.api_key_env);
     // Target 3: goal -> task, graph/vector memory, agent report.
     let mut memory = Memory::load(config.memory.clone());
     let planner = memory.planner_context(goal);
@@ -1382,6 +1496,67 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     let mut parse_failures = resumed.as_ref().map(|st| st.parse_failures).unwrap_or(0);
     let first_step = resumed.as_ref().map(|st| st.next_step.max(1)).unwrap_or(1);
     let mut terminal_answers = None;
+    let mut deterministic_open_attempted = resumed.as_ref().is_some_and(|st| st.deterministic_open_attempted);
+    macro_rules! complete_open_task {
+        ($evidence:expr, $step:expr) => {{
+            let evidence: String = $evidence;
+            executed += 1;
+            assertions.push(evidence.clone());
+            agent_report.assertions.push((format!("task {}/{} {}: {}", task_idx + 1, tasks.len(), tasks[task_idx].title, evidence), true));
+            agent_report.steps.push(StepRecord { step: $step, task: tasks[task_idx].title.clone(), screen_hash: "deterministic-open".into(), tree_empty: false, action: format!("{{\"tool\":\"deterministic_open\",\"summary\":{}}}", ai_http::json_string(&evidence)) });
+            memory.record("task", &format!("task {}/{} {} passed deterministic: {evidence}", task_idx + 1, tasks.len(), tasks[task_idx].title));
+            memory.record("action", &evidence);
+            set_status(&controls, &format!("task {}/{} done deterministic: {evidence}", task_idx + 1, tasks.len()));
+            push_event(&controls, "tool", &format!("done task {}/{}: {evidence}", task_idx + 1, tasks.len()));
+            if task_idx + 1 >= tasks.len() {
+                agent_report.passed = true;
+                agent_report.summary = evidence.clone();
+                memory.record("run", &format!("goal={goal} passed=true summary={evidence}"));
+                if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
+                write_report(config, true, &evidence, executed, start.elapsed().as_millis() as u64, assertions.clone());
+                println!("PASS: {evidence}");
+                return Ok(());
+            }
+            task_idx += 1;
+            task_actions = 0;
+            task_typed = false;
+            deterministic_open_attempted = false;
+            history.push(ai_http::Message::text("user", format!("{evidence}\nCurrent task {}/{}: {}. Perform it now; do not reopen the app.", task_idx + 1, tasks.len(), tasks[task_idx].title)));
+            let mut state = ResumeState::new(hash_text(goal), $step, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, start.elapsed().as_millis() as u64, last_sent.as_ref(), ocr_warned);
+            state.deterministic_open_attempted = false;
+            save_resume_state(&state_path, &state);
+        }};
+    }
+    // Deterministic open before any LLM call: config/CLI package, Turso
+    // app-memory package by label, or an app already foreground after the
+    // launch re-exec. The LLM never has to tap the launcher icon.
+    if let Some(label) = open_app_label(&tasks[task_idx].title) {
+        let foreground = signal(config).foreground();
+        let already_foreground = resumed.is_some() && !foreground.is_empty()
+            && !foreground.contains("id.tinydroid.home")
+            && config.package.as_ref().is_none_or(|pkg| ai_explore::foreground_is_target(&foreground, pkg) || ai_explore::foreground_is_target(&signal(config).drawn_activity, pkg));
+        let package_info: Option<(String, String)> = if let Some(pkg) = &config.package {
+            Some((pkg.clone(), "config/CLI package".into()))
+        } else if let Some((pkg, remembered_label, score)) = memory.package_for_app_label(&label) {
+            eprintln!("AI deterministic open: Turso app memory label {remembered_label:?} -> package {pkg} score {score:.2} for open label {label:?}");
+            Some((pkg, format!("Turso app memory label {remembered_label:?} score {score:.2}")))
+        } else { None };
+        if already_foreground {
+            let loading = wait_loading_settled(m, settle, &view_buffer, config);
+            let evidence = format!("Opened {label} deterministically: app already foreground {foreground:?} after launch; {loading}");
+            eprintln!("AI deterministic open done: {evidence}");
+            complete_open_task!(evidence, first_step);
+        } else if let Some((package, source)) = package_info {
+            deterministic_open_attempted = true;
+            let mut state = ResumeState::new(hash_text(goal), first_step, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, start.elapsed().as_millis() as u64, last_sent.as_ref(), ocr_warned);
+            state.deterministic_open_attempted = true;
+            save_resume_state(&state_path, &state);
+            let evidence = launch_package_deterministic(m, settle, &view_buffer, config, &package, &label, &source, &controls)?;
+            complete_open_task!(evidence, first_step);
+        } else {
+            eprintln!("AI deterministic open: no package known for label {label:?} (no config/CLI package, no Turso app-memory match); will try launcher tree/OCR selector before LLM");
+        }
+    }
 
     for step in first_step..=config.max_steps {
         if controls.stop.load(Ordering::Relaxed) { let summary = "AI run stopped"; write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]); return Err(summary.into()); }
@@ -1532,6 +1707,30 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 history.push(ai_http::Message::text("user", format!("{screen}\nWatcher text-aware: screenshot unavailable; tree text/state {} since the last sent screen.", if tree_changed == Some(true) { "changed" } else { "did not change" })));
             }
         }
+        // Deterministic launcher selector fallback: package unknown, but
+        // the launcher tree/OCR shows the app label. Tap it without LLM.
+        if !deterministic_open_attempted {
+            if let Some(label) = open_app_label(&tasks[task_idx].title) {
+                if let Some((x, y, why)) = deterministic_open_selector(&tree, current_ocr.as_ref(), &label) {
+                    deterministic_open_attempted = true;
+                    let mut state = ResumeState::new(hash_text(goal), step, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, start.elapsed().as_millis() as u64, last_sent.as_ref(), ocr_warned);
+                    state.deterministic_open_attempted = true;
+                    save_resume_state(&state_path, &state);
+                    eprintln!("AI deterministic open: label={label:?} selector tap {x},{y} ({why}); no LLM call");
+                    push_event(&controls, "thinking", &format!("Deterministic open: tapping launcher selector for {label} at {x},{y} ({why}), no LLM call"));
+                    push_event(&controls, "tool", &format!("tap {x},{y}"));
+                    execute(m, &Action::Tap(x as f32, y as f32), settle)?;
+                    let loading = wait_loading_settled(m, settle, &view_buffer, config);
+                    let evidence = format!("Opened {label} deterministically by launcher selector tap {x},{y} ({why}); foreground {:?}; {loading}", signal(config).foreground());
+                    eprintln!("AI deterministic open done: {evidence}");
+                    complete_open_task!(evidence, step);
+                    continue;
+                } else {
+                    eprintln!("AI deterministic open: no launcher tree/OCR selector matched label {label:?}; falling back to LLM for this open step");
+                    deterministic_open_attempted = true;
+                }
+            }
+        }
         // Proven path: same goal/task/screen passed before -> replay, no LLM
         // call. The fingerprint includes tree + OCR + tile hashes, so a
         // screen differing only by one small digit is a different screen.
@@ -1555,11 +1754,57 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         let request = history.clone();
         let vision = config.vision;
         let consent = config.consent_remote_screenshots;
+        let budget = ai_http::ChatBudget::new(config.llm_timeout_secs, config.llm_retries);
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || { let result = ai_http::chat(&endpoint, &model, key.as_deref(), &request, vision, consent); let _ = tx.send(result); });
+        std::thread::spawn(move || { let result = ai_http::chat_with_budget(&endpoint, &model, key.as_deref(), &request, vision, consent, budget); let _ = tx.send(result); });
         let wait_started = Instant::now();
         let mut last_wait_log = 0u64;
-        let response = loop { if wait_started.elapsed().as_secs() >= last_wait_log + 10 { last_wait_log = wait_started.elapsed().as_secs(); set_status(&controls, &format!("step {step} waiting for LLM {}s (model {})", last_wait_log, config.model)); } if start.elapsed() >= timeout { let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (see AI LLM logs above)", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx].title); write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); return Err(summary); } if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); } while controls.pause.load(Ordering::Relaxed) { settle(m, 100, false); } if let Ok(response) = rx.try_recv() { break response.map_err(|e| format!("AI step {step}: {e}"))?; } settle(m, 50, false); };
+        let response = loop {
+            let waited = wait_started.elapsed().as_secs();
+            if waited >= last_wait_log + 2 {
+                last_wait_log = waited;
+                let last = ai_http::last_worker_log();
+                let attempt = last.split("attempt ").nth(1).and_then(|x| x.split('/').next()).unwrap_or("?").trim().to_string();
+                let msg = format!("step {step} waiting for LLM {waited}s/{}s budget attempt {attempt}/{} model {} last_worker={last:?}", config.llm_timeout_secs, config.llm_retries, config.model);
+                eprintln!("AI {msg}");
+                set_status(&controls, &msg);
+                push_event(&controls, "thinking", &format!("Waiting for LLM: {waited}s/{}s budget, attempt {attempt}/{}, model {}, last worker log: {last}", config.llm_timeout_secs, config.llm_retries, config.model));
+            }
+            if start.elapsed() >= timeout {
+                let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (LLM budget {}s, model {}, endpoint {})", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx].title, config.llm_timeout_secs, config.model, config.endpoint);
+                agent_report.summary = summary.clone();
+                agent_report.assertions.push((tasks[task_idx].title.clone(), false));
+                memory.record("bug", &format!("goal={goal} {summary}"));
+                if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
+                write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                push_event(&controls, "thinking", &format!("{summary}. Ask user: check provider/model or rerun with --ai-llm-timeout."));
+                return Err(summary);
+            }
+            if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); }
+            while controls.pause.load(Ordering::Relaxed) { settle(m, 100, false); }
+            match rx.try_recv() {
+                Ok(Ok(response)) => break response,
+                Ok(Err(e)) => {
+                    let summary = format!("AI step {step} task {}/{} {} failed: {e} (model={} endpoint={} llm_budget={}s max_attempts={})", task_idx + 1, tasks.len(), tasks[task_idx].title, config.model, config.endpoint, config.llm_timeout_secs, config.llm_retries);
+                    eprintln!("{summary}");
+                    set_status(&controls, &summary);
+                    push_event(&controls, "thinking", &format!("{summary}. Ask user: provider timed out or failed; check model/endpoint/key, or rerun with a larger --ai-llm-timeout."));
+                    agent_report.summary = summary.clone();
+                    agent_report.assertions.push((tasks[task_idx].title.clone(), false));
+                    memory.record("bug", &format!("goal={goal} {summary}"));
+                    if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
+                    write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                    return Err(summary);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let summary = format!("AI step {step} task {}/{} {} failed: LLM worker channel disconnected (model={} endpoint={} llm_budget={}s)", task_idx + 1, tasks.len(), tasks[task_idx].title, config.model, config.endpoint, config.llm_timeout_secs);
+                    write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                    return Err(summary);
+                }
+            }
+            settle(m, 50, false);
+        };
         response };
         if !response.reasoning.trim().is_empty() { push_event(&controls, "thinking", &response.reasoning); }
         let response_text = response.content.clone();
@@ -1859,7 +2104,7 @@ impl Explorer {
             ai_http::json_string(&self.graph.coverage().summary()),
         );
         self.graph.events.push(line);
-        push_event(controls, "explore", &format!("{kind}: {text}"));
+        push_event(&controls, "explore", &format!("{kind}: {text}"));
         set_status(controls, &format!("explore {} | {}", self.graph.label, self.graph.coverage().summary()));
     }
     fn persist(&self) {
@@ -3222,7 +3467,18 @@ mod tests {
         assert!(parse_action(&big).is_err());
     }
 
-    #[test]
+        #[test]
+    fn deterministic_open_label_and_selector() {
+        assert_eq!(open_app_label("Open the Contacts manager App").as_deref(), Some("contacts manager"));
+        assert_eq!(open_app_label("Open Contacts manager and test CRUD").as_deref(), Some("contacts manager"));
+        assert_eq!(open_app_label("Create a contact"), None);
+        let tree = "0\t0\t600\t180\t760\tec---\tButton\tFiles\n1\t200\t600\t380\t760\tec---\tButton\tcontacts_m...";
+        let (x, y, why) = deterministic_open_selector(tree, None, "contacts manager").unwrap();
+        assert_eq!((x, y), (290, 680));
+        assert!(why.contains("contacts_m"));
+        assert!(deterministic_open_selector(tree, None, "calculator").is_none());
+    }
+#[test]
     fn resume_state_round_trips_step_and_task() {
         let st = ResumeState { goal_hash: "abc123".into(), next_step: 2, task_idx: 0, executed: 1, task_actions: 1, task_typed: false, done_rejections: 0, parse_failures: 1, elapsed_ms: 4200, ..Default::default() };
         assert_eq!(ResumeState::decode(&st.encode()), Some(st));

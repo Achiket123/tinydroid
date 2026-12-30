@@ -16,6 +16,10 @@ pub struct FileConfig {
     pub model: Option<String>,
     pub api_key_env: Option<String>,
     pub timeout_secs: Option<u64>,
+    /// Total budget for one LLM step including retries.
+    pub llm_timeout_secs: Option<u64>,
+    /// Maximum LLM attempts inside llm_timeout_secs.
+    pub llm_retries: Option<usize>,
     pub max_steps: Option<usize>,
     pub settle_secs: Option<u64>,
     /// Minimum seconds between LLM requests (rate-limit pacing).
@@ -129,6 +133,8 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
             "model" | "ai_model" => c.model = Some(s()),
             "api_key_env" | "key_env" | "ai_api_key_env" => c.api_key_env = Some(s()),
             "timeout" | "timeout_secs" | "ai_timeout" => u(&mut c.timeout_secs)?,
+            "llm_timeout" | "llm_timeout_secs" | "ai_llm_timeout" | "ai_llm_timeout_secs" | "step_timeout_secs" => u(&mut c.llm_timeout_secs)?,
+            "llm_retries" | "llm_max_attempts" | "ai_llm_retries" | "ai_llm_max_attempts" => z(&mut c.llm_retries)?,
             "max_steps" | "ai_max_steps" => z(&mut c.max_steps)?,
             "settle" | "settle_secs" | "ai_settle_secs" => u(&mut c.settle_secs)?,
             "min_interval_secs" | "pacing_secs" | "pacing" | "rate_limit_secs" | "ai_min_interval_secs" => u(&mut c.min_interval_secs)?,
@@ -257,6 +263,9 @@ mod tests {
         assert_eq!(x.explore_fresh, Some(false));
         assert_eq!(x.explore_recheck, Some(true));
         assert_eq!(parse("launch_timeout_secs: 40\n").unwrap().launch_timeout_secs, Some(40));
+        let l = parse("llm_timeout_secs: 45\nllm_retries: 2\n").unwrap();
+        assert_eq!(l.llm_timeout_secs, Some(45));
+        assert_eq!(l.llm_retries, Some(2));
     }
 
     #[test]

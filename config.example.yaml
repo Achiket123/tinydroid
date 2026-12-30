@@ -17,6 +17,11 @@ unlimited_tokens: false
 pacing_secs: 12
 
 timeout_secs: 600
+# Total budget for ONE LLM step including retries. A hung provider ends
+# the step at this budget (worker killed at budget+5s), not after 6x120s.
+llm_timeout_secs: 60
+# Maximum attempts inside llm_timeout_secs.
+llm_retries: 3
 # How long to wait after launching an app for its first meaningful frame
 # (foreground activity drawn, not launcher/status-only pixels).
 launch_timeout_secs: 30

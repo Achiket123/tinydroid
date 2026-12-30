@@ -1,5 +1,54 @@
-use std::io::{Read, Write};
-use std::time::Duration;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Total wall-clock budget for one LLM step, including every retry.
+/// Previously one step could run 6 attempts x 120s inside a worker whose
+/// parent kill cap was 900s, so a hung provider looked like a hung run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatBudget {
+    pub timeout: Duration,
+    /// Maximum attempts inside the budget (not retries after the first).
+    pub max_attempts: usize,
+}
+impl Default for ChatBudget {
+    fn default() -> Self { Self { timeout: Duration::from_secs(60), max_attempts: 3 } }
+}
+impl ChatBudget {
+    pub fn new(timeout_secs: u64, max_attempts: usize) -> Self {
+        Self { timeout: Duration::from_secs(timeout_secs.clamp(5, 600)), max_attempts: max_attempts.clamp(1, 6) }
+    }
+    pub fn worker_deadline(self) -> Duration { self.timeout + Duration::from_secs(5) }
+    fn remaining(self, started: Instant) -> Duration { self.timeout.saturating_sub(started.elapsed()) }
+    fn attempt_timeouts(self, started: Instant) -> Option<(Duration, Duration, Duration, Duration)> {
+        let remaining = self.remaining(started);
+        if remaining < Duration::from_millis(250) { return None; }
+        Some((
+            Duration::from_secs(15).min(remaining),
+            Duration::from_secs(30).min(remaining),
+            Duration::from_secs(10).min(remaining),
+            remaining,
+        ))
+    }
+    fn bounded_delay(self, started: Instant, delay: Option<Duration>) -> Option<Duration> {
+        let delay = delay?;
+        let remaining = self.remaining(started);
+        // Keep a small reserve for the next attempt; a server wait that
+        // consumes the whole step budget ends the step instead of hanging.
+        if delay + Duration::from_secs(2) >= remaining { None } else { Some(delay) }
+    }
+}
+
+static LAST_WORKER_LOG: OnceLock<Mutex<String>> = OnceLock::new();
+fn note_worker_log(line: &str) {
+    let slot = LAST_WORKER_LOG.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut last) = slot.lock() { *last = line.chars().take(500).collect(); }
+}
+pub fn last_worker_log() -> String {
+    LAST_WORKER_LOG.get().and_then(|m| m.lock().ok()).map(|v| v.clone()).unwrap_or_default()
+}
+fn worker_log(line: String) { note_worker_log(&line); eprintln!("{line}"); }
+
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentPart {
@@ -279,6 +328,20 @@ fn transport_retry_delay(attempt: usize) -> Option<Duration> {
     }
 }
 
+fn retry_delay_bounded(status: u16, attempt: usize, server_wait: Option<Duration>, max_attempts: usize) -> Option<Duration> {
+    if attempt + 1 >= max_attempts { return None; }
+    // Reuse the old delay shapes, but the attempt cap is now the step budget's.
+    if status == 429 {
+        let backoff = Duration::from_secs(5 * (attempt as u64 + 1));
+        let wait = server_wait.map(|w| w + Duration::from_secs(1)).unwrap_or(backoff);
+        return Some(wait.max(backoff).min(Duration::from_secs(70)));
+    }
+    if status >= 500 { Some(Duration::from_secs((1 << attempt).min(16))) } else { None }
+}
+fn transport_retry_delay_bounded(attempt: usize, max_attempts: usize) -> Option<Duration> {
+    if attempt + 1 >= max_attempts { None } else { Some(Duration::from_secs((1 << attempt).min(16))) }
+}
+
 /// One-line, key-redacted detail for logs/errors: never leak the API key,
 /// never let a provider body break the log into many lines.
 fn sanitize_detail(text: &str, api_key: Option<&str>) -> String {
@@ -455,11 +518,15 @@ pub fn run_worker() -> i32 {
     let key = std::env::var("TINYDROID_AI_WORKER_KEY").ok().filter(|k| !k.is_empty());
     let vision = std::env::var("TINYDROID_AI_WORKER_VISION").map_or(false, |v| v == "1");
     let consent = std::env::var("TINYDROID_AI_WORKER_CONSENT").map_or(false, |v| v == "1");
+    let budget = ChatBudget::new(
+        std::env::var("TINYDROID_AI_WORKER_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60),
+        std::env::var("TINYDROID_AI_WORKER_MAX_ATTEMPTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3),
+    );
     let mut body = String::new();
     let result = std::io::stdin().read_to_string(&mut body)
         .map_err(|e| format!("AI HTTP worker cannot read request stdin: {e}"))
         .and_then(|_| validate_endpoint(&endpoint, key.is_some(), vision, consent))
-        .and_then(|_| chat_direct(&endpoint, &model, key.as_deref(), &body, vision));
+        .and_then(|_| chat_direct(&endpoint, &model, key.as_deref(), &body, vision, budget));
     let line = encode_worker_result(&result);
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}");
@@ -467,9 +534,9 @@ pub fn run_worker() -> i32 {
     0
 }
 
-fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &str, sends_image: bool, consent: bool) -> Result<ChatReply, String> {
+fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &str, sends_image: bool, consent: bool, budget: ChatBudget) -> Result<ChatReply, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find own exe for AI HTTP worker: {e}"))?;
-    eprintln!("AI LLM worker: spawning isolated child process {} --ai-http-worker (heap packing cannot touch its TLS buffers)", exe.display());
+    worker_log(format!("AI LLM worker: spawning isolated child process {} --ai-http-worker budget={}s max_attempts={} (heap packing cannot touch its TLS buffers)", exe.display(), budget.timeout.as_secs(), budget.max_attempts));
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("--ai-http-worker")
         .env("TINYDROID_AI_HTTP_WORKER", "1")
@@ -477,15 +544,28 @@ fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &st
         .env("TINYDROID_AI_WORKER_MODEL", model)
         .env("TINYDROID_AI_WORKER_VISION", if sends_image { "1" } else { "0" })
         .env("TINYDROID_AI_WORKER_CONSENT", if consent { "1" } else { "0" })
+        .env("TINYDROID_AI_WORKER_TIMEOUT_SECS", budget.timeout.as_secs().to_string())
+        .env("TINYDROID_AI_WORKER_MAX_ATTEMPTS", budget.max_attempts.to_string())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit());
+        .stderr(std::process::Stdio::piped());
     match api_key {
         Some(key) => { cmd.env("TINYDROID_AI_WORKER_KEY", key); }
         None => { cmd.env_remove("TINYDROID_AI_WORKER_KEY"); }
     }
     let mut child = cmd.spawn().map_err(|e| format!("cannot spawn AI HTTP worker {}: {e}", exe.display()))?;
     let pid = child.id();
+    worker_log(format!("AI LLM worker: pid={pid} started budget={}s max_attempts={}", budget.timeout.as_secs(), budget.max_attempts));
+    // Forward worker stderr live: request/attempt/response logs must be
+    // visible in the parent console while the step is waiting, not only
+    // after the child exits. The last line feeds the panel heartbeat.
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                match line { Ok(line) => worker_log(line), Err(_) => break }
+            }
+        });
+    }
     // Write the body on a side thread so a large request cannot deadlock
     // against the child's stdout pipe.
     let mut stdin = child.stdin.take().ok_or("AI HTTP worker stdin unavailable")?;
@@ -493,9 +573,10 @@ fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &st
     let writer = std::thread::spawn(move || { let _ = stdin.write_all(owned.as_bytes()); let _ = stdin.flush(); });
     let mut stdout = child.stdout.take().ok_or("AI HTTP worker stdout unavailable")?;
     let started = std::time::Instant::now();
-    // Child retries cap out well under this; kill a truly stuck worker so
-    // the step fails with a clear error instead of hanging forever.
-    let deadline = Duration::from_secs(900);
+    // Kill at the step budget plus a small grace for the child to print
+    // its result line. Never the old 900s cap.
+    let deadline = budget.worker_deadline();
+    let mut last_heartbeat = 0u64;
     let mut out: Vec<u8> = Vec::new();
     let mut buf = [0u8; 8192];
     let status = loop {
@@ -506,12 +587,17 @@ fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &st
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = writer.join();
-                    return Err(format!("AI HTTP worker pid={pid} timed out after {}s and was killed", deadline.as_secs()));
+                    return Err(format!("LLM step timed out after {}s budget (worker pid={pid} killed at {}s, max_attempts={}, last_worker_log={:?})", budget.timeout.as_secs(), deadline.as_secs(), budget.max_attempts, last_worker_log()));
                 }
                 // Drain what is available without blocking the deadline check
                 // on platforms where the pipe read would wait: the reply is
                 // one small line, so a short sleep-poll is enough; final
                 // drain below reads to EOF after exit.
+                let elapsed = started.elapsed().as_secs();
+                if elapsed >= last_heartbeat + 5 {
+                    last_heartbeat = elapsed;
+                    worker_log(format!("AI LLM worker: pid={pid} waiting elapsed={elapsed}s/{}s budget last={:?}", budget.timeout.as_secs(), last_worker_log()));
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return Err(format!("AI HTTP worker pid={pid} wait failed: {e}")),
@@ -528,7 +614,7 @@ fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &st
     }
     let text = String::from_utf8_lossy(&out);
     let line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-    eprintln!("AI LLM worker: pid={pid} exited status={status} elapsed={}s reply_bytes={}", started.elapsed().as_secs(), out.len());
+    worker_log(format!("AI LLM worker: pid={pid} exited status={status} elapsed={}s/{}s reply_bytes={}", started.elapsed().as_secs(), budget.timeout.as_secs(), out.len()));
     if line.is_empty() {
         return Err(format!("AI HTTP worker pid={pid} exited {status} with no reply on stdout (see its stderr logs above)"));
     }
@@ -543,6 +629,18 @@ pub fn chat(
     vision: bool,
     consent_remote_screenshots: bool,
 ) -> Result<ChatReply, String> {
+    chat_with_budget(endpoint, model, api_key, messages, vision, consent_remote_screenshots, ChatBudget::default())
+}
+
+pub fn chat_with_budget(
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&str>,
+    messages: &[Message],
+    vision: bool,
+    consent_remote_screenshots: bool,
+    budget: ChatBudget,
+) -> Result<ChatReply, String> {
     let sends_image = messages.iter().any(|m| m.has_image());
     validate_endpoint(
         endpoint,
@@ -552,10 +650,10 @@ pub fn chat(
     )?;
     let body = build_request_body(model, messages);
     if use_worker() {
-        return chat_via_worker(endpoint, model, api_key, &body, sends_image, consent_remote_screenshots);
+        return chat_via_worker(endpoint, model, api_key, &body, sends_image, consent_remote_screenshots, budget);
     }
     eprintln!("AI LLM worker: disabled (TINYDROID_AI_HTTP_IN_PROCESS=1), HTTP runs in-process");
-    chat_direct(endpoint, model, api_key, &body, sends_image)
+    chat_direct(endpoint, model, api_key, &body, sends_image, budget)
 }
 
 fn chat_direct(
@@ -564,22 +662,26 @@ fn chat_direct(
     api_key: Option<&str>,
     body: &str,
     sends_image: bool,
+    budget: ChatBudget,
 ) -> Result<ChatReply, String> {
     let body = body.to_string();
-    eprintln!("AI LLM request: model={model} endpoint={endpoint} vision={sends_image} body_bytes={} key={} timeouts=connect15s/read90s/write30s/overall120s retries=6", body.len(), if api_key.is_some() { "present" } else { "missing" });
-    eprintln!("AI LLM request headers: Content-Type=application/json Accept=application/json Accept-Encoding=identity Connection=close Authorization={}", if api_key.is_some() { "Bearer [redacted]" } else { "none" });
-    eprintln!("AI LLM request body: {}", loggable_request(&body, api_key));
+    worker_log(format!("AI LLM request: model={model} endpoint={endpoint} vision={sends_image} body_bytes={} key={} budget={}s max_attempts={} per_attempt_timeouts=connect<=15s/read<=30s/write<=10s/overall<=remaining", body.len(), if api_key.is_some() { "present" } else { "missing" }, budget.timeout.as_secs(), budget.max_attempts));
+    worker_log(format!("AI LLM request headers: Content-Type=application/json Accept=application/json Accept-Encoding=identity Connection=close Authorization={}", if api_key.is_some() { "Bearer [redacted]" } else { "none" }));
+    worker_log(format!("AI LLM request body: {}", loggable_request(&body, api_key)));
     let started = std::time::Instant::now();
-    for attempt in 0..6 {
+    for attempt in 0..budget.max_attempts {
         // Fresh agent (no pooled connection reuse) and Connection: close on
         // every attempt: a stale/reused socket is a prime suspect for the
         // Windows WSAEFAULT (10014) response-read failures, and identity
         // encoding keeps chunked/gzip handling out of the path entirely.
+        let Some((connect, read, write, overall)) = budget.attempt_timeouts(started) else {
+            return Err(format!("LLM step timed out after {}s budget before attempt {}/{} (model={model} endpoint={endpoint})", budget.timeout.as_secs(), attempt + 1, budget.max_attempts));
+        };
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(90))
-            .timeout_write(Duration::from_secs(30))
-            .timeout(Duration::from_secs(120))
+            .timeout_connect(connect)
+            .timeout_read(read)
+            .timeout_write(write)
+            .timeout(overall)
             .build();
         let mut request = agent
             .post(endpoint)
@@ -590,7 +692,7 @@ fn chat_direct(
         if let Some(key) = api_key {
             request = request.set("Authorization", &format!("Bearer {key}"));
         }
-        eprintln!("AI LLM attempt {}/6 elapsed={}s", attempt + 1, started.elapsed().as_secs());
+        worker_log(format!("AI LLM attempt {}/{} elapsed={}s/{}s request_sent=true", attempt + 1, budget.max_attempts, started.elapsed().as_secs(), budget.timeout.as_secs()));
         match request.send_string(&body) {
             Ok(response) => {
                 let status = response.status();
@@ -600,21 +702,21 @@ fn chat_direct(
                 match read_body(response.into_reader(), 4 * 1024 * 1024) {
                     Ok(bytes) => {
                         let text = String::from_utf8_lossy(&bytes).into_owned();
-                        eprintln!("AI LLM response: status={status} elapsed={}s bytes={} content_type={content_type} content_length={content_length} transfer_encoding={transfer_encoding}", started.elapsed().as_secs(), text.len());
-                        eprintln!("AI LLM response body: {}", loggable_response(&text, api_key));
+                        worker_log(format!("AI LLM response: status={status} attempt={}/{} elapsed={}s/{}s bytes={} content_type={content_type} content_length={content_length} transfer_encoding={transfer_encoding}", attempt + 1, budget.max_attempts, started.elapsed().as_secs(), budget.timeout.as_secs(), text.len()));
+                        worker_log(format!("AI LLM response body: {}", loggable_response(&text, api_key)));
                         return extract_reply(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet_redacted(&text, api_key)));
                     }
                     Err((partial, e)) => {
                         let detail = sanitize_detail(&format!("{e} io_kind={:?} os_error={:?}", e.kind(), e.raw_os_error()), api_key);
                         let partial_text = String::from_utf8_lossy(&partial).into_owned();
-                        eprintln!("AI LLM response read error: status={status} attempt={}/6 elapsed={}s partial_bytes={} content_type={content_type} content_length={content_length} transfer_encoding={transfer_encoding} detail={detail}", attempt + 1, started.elapsed().as_secs(), partial.len());
+                        eprintln!("AI LLM response read error: status={status} attempt={}/{} elapsed={}s partial_bytes={} content_type={content_type} content_length={content_length} transfer_encoding={transfer_encoding} detail={detail}", attempt + 1, budget.max_attempts, started.elapsed().as_secs(), partial.len());
                         eprintln!("AI LLM response partial body: {}", loggable_response(&partial_text, api_key));
-                        if let Some(delay) = transport_retry_delay(attempt) {
-                            eprintln!("AI LLM retrying in {}s (response read error)", delay.as_secs());
+                        if let Some(delay) = budget.bounded_delay(started, transport_retry_delay_bounded(attempt, budget.max_attempts)) {
+                            worker_log(format!("AI LLM retrying in {}s (response read error, budget {}s)", delay.as_secs(), budget.timeout.as_secs()));
                             std::thread::sleep(delay);
                             continue;
                         }
-                        return Err(format!("LLM response read failed after {}s (6 attempts): {detail}", started.elapsed().as_secs()));
+                        return Err(format!("LLM response read failed after {}s/{}s budget ({} attempts): {detail}", started.elapsed().as_secs(), budget.timeout.as_secs(), attempt + 1));
                     }
                 }
             }
@@ -627,29 +729,29 @@ fn chat_direct(
                 };
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let snippet = error_snippet_redacted(&text, api_key);
-                eprintln!("AI LLM HTTP error: status={status} status_text={status_text} attempt={}/6 elapsed={}s retry_after={} detail={snippet}{}", attempt + 1, started.elapsed().as_secs(), retry_after.as_deref().unwrap_or("none"), read_error.map(|e| format!(" body_read_error={e} io_kind={:?} os_error={:?}", e.kind(), e.raw_os_error())).unwrap_or_default());
-                eprintln!("AI LLM response body: {}", loggable_response(&text, api_key));
+                eprintln!("AI LLM HTTP error: status={status} status_text={status_text} attempt={}/{} elapsed={}s retry_after={} detail={snippet}{}", attempt + 1, budget.max_attempts, started.elapsed().as_secs(), retry_after.as_deref().unwrap_or("none"), read_error.map(|e| format!(" body_read_error={e} io_kind={:?} os_error={:?}", e.kind(), e.raw_os_error())).unwrap_or_default());
+                worker_log(format!("AI LLM response body: {}", loggable_response(&text, api_key)));
                 let server_wait = if status == 429 { rate_limit_wait(retry_after.as_deref(), &text) } else { None };
-                if let Some(delay) = retry_delay_with_wait(status, attempt, server_wait) {
-                    eprintln!("AI LLM retrying in {:.1}s{}", delay.as_secs_f64(), if server_wait.is_some() { " (server rate-limit wait)" } else { "" });
+                if let Some(delay) = budget.bounded_delay(started, retry_delay_bounded(status, attempt, server_wait, budget.max_attempts)) {
+                    worker_log(format!("AI LLM retrying in {:.1}s{} (budget {}s)", delay.as_secs_f64(), if server_wait.is_some() { " (server rate-limit wait)" } else { "" }, budget.timeout.as_secs()));
                     std::thread::sleep(delay);
                     continue;
                 }
-                return Err(format!("LLM HTTP error {status}: {snippet}"));
+                return Err(format!("LLM HTTP error {status} after {}s/{}s budget attempt {}/{}: {snippet}", started.elapsed().as_secs(), budget.timeout.as_secs(), attempt + 1, budget.max_attempts));
             }
             Err(ureq::Error::Transport(error)) => {
                 let detail = transport_detail(&error, api_key);
-                eprintln!("AI LLM transport error: attempt={}/6 elapsed={}s detail={detail}", attempt + 1, started.elapsed().as_secs());
-                if let Some(delay) = transport_retry_delay(attempt) {
-                    eprintln!("AI LLM retrying in {}s", delay.as_secs());
+                worker_log(format!("AI LLM transport error: attempt={}/{} elapsed={}s/{}s detail={detail}", attempt + 1, budget.max_attempts, started.elapsed().as_secs(), budget.timeout.as_secs()));
+                if let Some(delay) = budget.bounded_delay(started, transport_retry_delay_bounded(attempt, budget.max_attempts)) {
+                    worker_log(format!("AI LLM retrying in {}s (budget {}s)", delay.as_secs(), budget.timeout.as_secs()));
                     std::thread::sleep(delay);
                     continue;
                 }
-                return Err(format!("LLM request failed after {}s (6 attempts): {detail} (check endpoint, model, key, network)", started.elapsed().as_secs()));
+                return Err(format!("LLM request failed after {}s/{}s budget ({} attempts): {detail} (check endpoint, model, key, network)", started.elapsed().as_secs(), budget.timeout.as_secs(), attempt + 1));
             }
         }
     }
-    Err("LLM request failed: retries exhausted".into())
+    Err(format!("LLM step timed out after {}s budget ({} attempts exhausted, model={model} endpoint={endpoint})", budget.timeout.as_secs(), budget.max_attempts))
 }
 
 #[cfg(test)]
@@ -764,6 +866,21 @@ mod tests {
         let truncated = loggable_response(&long, None);
         assert!(truncated.contains("[truncated 1000 chars]"));
         assert_eq!(loggable_response("bad secret123", Some("secret123")), "bad [redacted]");
+    }
+
+    #[test]
+    fn chat_budget_caps_attempts_timeouts_and_waits() {
+        let budget = ChatBudget::new(60, 3);
+        assert_eq!(budget.worker_deadline(), Duration::from_secs(65));
+        let started = Instant::now() - Duration::from_secs(45);
+        let (_, read, _, overall) = budget.attempt_timeouts(started).unwrap();
+        assert!(read <= Duration::from_secs(15));
+        assert!(overall <= Duration::from_secs(15));
+        assert_eq!(transport_retry_delay_bounded(2, 3), None);
+        assert_eq!(retry_delay_bounded(429, 2, Some(Duration::from_secs(30)), 3), None);
+        assert_eq!(budget.bounded_delay(started, Some(Duration::from_secs(30))), None);
+        assert!(budget.bounded_delay(Instant::now(), Some(Duration::from_secs(5))).is_some());
+        assert_eq!(ChatBudget::new(1, 99), ChatBudget { timeout: Duration::from_secs(5), max_attempts: 6 });
     }
 
     #[test]
