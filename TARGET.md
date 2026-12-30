@@ -39,3 +39,31 @@ No change: core/src/robot.rs, core/src/fw/view.rs, java/tinydroid/Access.java, w
 3. Headless --script ai "goal" + --ai-save replay
 4. --serve drawer UI + vault key
 5. Vision JPEG, Windows panel, TLS
+
+
+# TinyDroid AI Testing Target 2
+
+Date: 30 Dec 2026
+Current pushed: a7a3c73 partial ai_http.rs vision types.
+
+## Done
+- View tree text loop, robot gate actions, replay save
+- ai_http: Message/ContentPart, JPEG base64, image_url body, consent check, JSON parsing, tests
+
+## Remaining
+1. Wire screenshot capture into ai.rs loop, send image each step with --ai-vision consent flag
+2. Auto-launch --app APK / --ai-package to foreground, fail if launcher
+3. ask_user wait for answer and resume, terminal and browser
+4. Async HTTP worker thread, viewer keeps pumping, stop/pause responsive
+5. Assertions: assert_text, assert_element, assert_gone, recorded pass/fail
+6. Report JSON + human summary + exit code 0 pass, non-zero fail
+7. Serve panel: goal, start/stop/pause, transcript, ask_user box, pass/fail
+8. Replay assertions without LLM for CI
+9. Vault key storage, broader redaction, consent prompt
+10. Tests: parsing, compaction, report, replay, ask_user state
+11. README exact Contacts Manager command
+12. End-to-end verify on Windows with debuggable APK
+
+## Order
+Launch, vision wiring, ask_user, assertions/report, async, panel, replay, vault, docs, e2e.
+Antigravity quota resets about 4 Jan 2027.

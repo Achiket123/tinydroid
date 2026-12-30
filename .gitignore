@@ -6,6 +6,7 @@ web/www/*.wasm
 web/www/packs.json
 __pycache__/
 .env
+ai-screenshots/
 /image-win/
 /web/www/NOTICE*.txt
 /web/www/LICENSE.txt

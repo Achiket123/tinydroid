@@ -220,6 +220,27 @@ pub fn validate_endpoint(
     Ok(())
 }
 
+fn retry_delay(status: u16, attempt: usize) -> Option<Duration> {
+    if attempt >= 7 {
+        return None;
+    }
+    if status == 429 {
+        Some(Duration::from_secs(10 * (attempt as u64 + 1)))
+    } else if status >= 500 {
+        Some(Duration::from_secs(1 << attempt))
+    } else {
+        None
+    }
+}
+
+fn transport_retry_delay(attempt: usize) -> Option<Duration> {
+    if attempt >= 7 {
+        None
+    } else {
+        Some(Duration::from_secs(1 << attempt))
+    }
+}
+
 pub fn build_request_body(model: &str, messages: &[Message]) -> String {
     let msgs = messages
         .iter()
@@ -283,13 +304,36 @@ pub fn chat(
     if let Some(key) = api_key {
         request = request.set("Authorization", &format!("Bearer {key}"));
     }
-    let response = request.send_string(&body).map_err(|e| match e {
-        ureq::Error::Status(status, _) => format!("LLM HTTP error: {status}"),
-        ureq::Error::Transport(error) => {
-            // Never include request body, images, or credentials in error strings.
-            format!("LLM request failed: {}", error.kind())
+    let mut response = None;
+    let mut last_status = None;
+    for attempt in 0..8 {
+        match request.clone().send_string(&body) {
+            Ok(r) => {
+                response = Some(r);
+                break;
+            }
+            Err(ureq::Error::Status(status, _)) => {
+                if let Some(delay) = retry_delay(status, attempt) {
+                    last_status = Some(status);
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                return Err(format!("LLM HTTP error: {status}"));
+            }
+            Err(ureq::Error::Transport(error)) => {
+                // Never include request body, images, or credentials in error strings.
+                if let Some(delay) = transport_retry_delay(attempt) {
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                return Err(format!("LLM request failed: {}", error.kind()));
+            }
         }
-    })?;
+    }
+    let response = match response {
+        Some(r) => r,
+        None => return Err(format!("LLM HTTP error: {}", last_status.unwrap_or(429))),
+    };
     let mut text = String::new();
     response
         .into_reader()
@@ -362,5 +406,17 @@ mod tests {
         assert_eq!(b64(b"fo"), "Zm8=");
         assert_eq!(b64(b"foo"), "Zm9v");
         assert_eq!(b64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn retries_rate_limits_with_backoff() {
+        assert_eq!(retry_delay(429, 0), Some(Duration::from_secs(10)));
+        assert_eq!(retry_delay(429, 1), Some(Duration::from_secs(20)));
+        assert_eq!(retry_delay(429, 7), None);
+        assert_eq!(retry_delay(503, 2), Some(Duration::from_secs(4)));
+        assert_eq!(retry_delay(400, 0), None);
+        assert_eq!(transport_retry_delay(0), Some(Duration::from_secs(1)));
+        assert_eq!(transport_retry_delay(3), Some(Duration::from_secs(8)));
+        assert_eq!(transport_retry_delay(7), None);
     }
 }

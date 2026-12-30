@@ -44,6 +44,14 @@ and open http://localhost:8080.
 
 Android Studio, Gradle, Flutter and React Native find the device like any other. On Linux, start it with `--adb` for that. `logcat`, `am instrument`, `run-as`, `forward` and `reverse` work, and your app reaches the computer as `10.0.2.2`, as in the official emulator. Only a debugger (JDWP) is missing so far. [More about adb](docs/usage.md#developing-with-adb)
 
+## AI UI test
+
+To launch the debuggable Contacts Manager app and run an AI-assisted UI test:
+
+    tinydroid --app ContactsManager.apk --ai-package com.android.contacts --ai-vision --ai-consent-screenshots --ai-report ai-report.json ai "Open Contacts Manager and verify that the app title is visible"
+
+Each AI step saves an annotated JPEG under `ai-screenshots/run-<timestamp>-<pid>-<sequence>/` by default, whether or not the model receives vision. Add `--ai-vision` to send those screenshots to a vision-capable model. Set `--ai-screenshot-dir DIR` to choose another parent directory.
+
 ## How it fits into 50 MB
 
 Emulators run a whole phone: a kernel, its drivers, some hundred processes. Tinydroid leaves the phone away and keeps what apps see of it.
