@@ -51,7 +51,7 @@ fn let_go(vm: &mut Vm, h: i64) {
 /// just turned, and until then nothing is shown, so that nobody sees windows that have the old size.
 pub struct Screen { pub w: i32, pub h: i32, pub dpi: i32, pub fmt: Fmt, pub seq: u32, pub damage: IRect, pub on: bool, pub held: bool, /* until when a device without a window shows nothing */ pub empty: u64, pub turn: i32, pub wait: u64, band: Vec<u8>, grab: Grab, /* the graphics card has put the last picture into the window */ straight: bool, /* what lies above the picture of the graphics card; None: not drawn since it changed */ above: Option<Rc<crate::gl::host::Above>>, /* whose picture that was */ front: Option<Weak<RefCell<Surf>>>, /* how often it was looked for what changed */ pub round: u32, /* for tests: what a host has seen so far */ proof: Option<Box<proof::Proof>> }
 #[derive(Default)]
-enum Grab { #[default] No, Wanted, Done(Vec<u32>) }
+enum Grab { #[default] No, Wanted, Done(Vec<u32>, u64) }
 /// Lines that are drawn at a time
 const BAND: i32 = 128;
 impl Default for Screen { fn default() -> Screen { Screen { w: 540, h: 960, dpi: 240, fmt: Fmt::Rgba, seq: 0, damage: IRect::default(), on: true, held: false, empty: 0, turn: 0, wait: 0, band: vec![], grab: Grab::No, straight: false, above: None, front: None, round: 0, proof: None } } }
@@ -71,17 +71,31 @@ pub fn turn(vm: &mut Vm, r: i32) {
     s.damage = IRect::new(0, 0, w, h);
     if s.seq != 0 { s.wait = until; }
     // a picture that nobody has fetched yet has the old shape
-    if let Grab::Done(_) = s.grab { s.grab = Grab::Wanted; }
+    if let Grab::Done(..) = s.grab { s.grab = Grab::Wanted; }
     vm.ext.fw.stack.clear();
     vm.host.turned(w, h);
     rt_schedule(vm);
 }
 pub fn grab(vm: &mut Vm) -> Option<Vec<u32>> {
+    let now = vm.host.now();
     let s = &mut vm.ext.fw.screen;
     match std::mem::take(&mut s.grab) {
-        Grab::Done(v) => Some(v),
+        // A frame filled for an abandoned capture must not be handed to the
+        // next caller as if it were the current UI (launcher pixels after
+        // the app has opened). Fresh Done frames are taken within one
+        // settle tick of compose filling them.
+        Grab::Done(v, at) if now.saturating_sub(at) <= 2_000_000_000 => Some(v),
         _ => { s.grab = Grab::Wanted; s.damage = IRect::new(0, 0, s.w, s.h); rt_schedule(vm); None }
     }
+}
+fn fill_grab(vm: &mut Vm, vis: &[Vis], full: &IRect) {
+    if !matches!(vm.ext.fw.screen.grab, Grab::Wanted) { return; }
+    let mut p = vec![0u32; (full.w() * full.h()) as usize];
+    let open = if vis.iter().any(|v| v.secret()) { Some(vis.iter().map(|v| v.black()).collect::<Vec<_>>()) } else { None };
+    paint(vm, open.as_deref().unwrap_or(vis), full, p.as_mut_ptr() as *mut u8, full.w() as usize * 4, Fmt::Rgba);
+    for x in &mut p { *x |= 0xff00_0000; }
+    let at = vm.host.now();
+    vm.ext.fw.screen.grab = Grab::Done(p, at);
 }
 
 /// Ask for a compositor pass at the next frame.
@@ -236,17 +250,14 @@ pub fn compose(vm: &mut Vm) -> bool {
     let (items, more, drawn) = look(vm, &vis, &full);
     let new = plan(&items, &full, &more, true);
     vm.ext.fw.ledger.add(LOOK, began);
+    // Fulfil a grab even when nothing changed / no window is visible yet.
+    // Returning early here left Grab::Wanted pending forever, so capture
+    // reported "no frame" while the UI was in fact settled (or blank).
+    fill_grab(vm, &vis, &full);
     if new.paint.is_empty() && new.copy.is_empty() { return false; }
     crate::gfx::again::turn();
     // all nodes say now that they are on this picture: whoever does not show it has to remember what is missing
     let all = new.paint.iter().chain(&new.copy).fold(IRect::default(), |a, r| a.union(r));
-    if let Grab::Wanted = vm.ext.fw.screen.grab {
-        let mut p = vec![0u32; (full.w() * full.h()) as usize];
-        let open = if vis.iter().any(|v| v.secret()) { Some(vis.iter().map(|v| v.black()).collect::<Vec<_>>()) } else { None };
-        paint(vm, open.as_deref().unwrap_or(&vis), &full, p.as_mut_ptr() as *mut u8, full.w() as usize * 4, Fmt::Rgba);
-        for x in &mut p { *x |= 0xff00_0000; }
-        vm.ext.fw.screen.grab = Grab::Done(p);
-    }
     // no window: an app is about to come or to go. What was there before looks better than nothing, but not for ever
     if vis.is_empty() {
         let now = vm.host.now();

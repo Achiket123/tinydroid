@@ -4,7 +4,7 @@ use crate::ai_http;
 use crate::ai_ocr::{self, OcrError, OcrMode, OcrResult};
 use tinydroid_core::machine::Machine;
 use std::fs::OpenOptions;
-use std::io::{Write, BufRead};
+use std::io::Write;
 use std::collections::HashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -57,27 +57,115 @@ pub struct Config {
     /// True when this process is the re-exec after an app Open: resume
     /// step/task from the state file instead of restarting at step 1.
     pub resume: bool,
+    pub launch_timeout_secs: u64,
     /// Deterministic graph exploration settings (explore command).
     pub explore: ExploreSettings,
     pub controls: Controls,
     pub run_signal: Option<Arc<Mutex<RunSignal>>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RunSignal {
     pub crash: Option<String>,
     pub foreground_package_expected: Option<String>,
     pub foreground_package_seen: Option<String>,
+    pub foreground_activity: String,
+    pub drawn_activity: String,
+    pub idle_activity: String,
+    pub home: bool,
+    pub frame_seq: u32,
+    pub screen_held: bool,
+    pub serve_frame_age_ms: Option<u64>,
+    pub serve_frames: u64,
+    pub serve_ready: String,
+    pub last_event: String,
 }
 
 impl RunSignal {
-    pub fn new() -> Self {
-        RunSignal {
-            crash: None,
-            foreground_package_expected: None,
-            foreground_package_seen: None,
+    pub fn new() -> Self { Self::default() }
+    pub fn for_guest(guest: &str) -> Self {
+        let mut sig = Self::default();
+        if guest.trim().is_empty() {
+            sig.home = true;
+            sig.foreground_package_seen = Some("id.tinydroid.home".into());
+            sig.foreground_activity = "id.tinydroid.home/id.tinydroid.home.Home".into();
+        } else {
+            let pkg = ai_explore::package_of(guest);
+            if !pkg.is_empty() {
+                sig.foreground_package_seen = Some(pkg);
+                sig.foreground_activity = guest.to_string();
+            }
+        }
+        sig
+    }
+    pub fn note_crash(&mut self, crash: &str) {
+        self.crash = Some(crash.to_string());
+        self.last_event = format!("crash {crash}");
+    }
+    pub fn note_event(&mut self, event: &tinydroid_core::machine::Event) {
+        use tinydroid_core::machine::Event;
+        match event {
+            Event::Home => {
+                self.home = true;
+                self.foreground_package_seen = Some("id.tinydroid.home".into());
+                self.foreground_activity = "id.tinydroid.home/id.tinydroid.home.Home".into();
+                self.last_event = "home".into();
+            }
+            Event::Open(x) => {
+                self.crash = None;
+                self.home = false;
+                let pkg = ai_explore::package_of(x);
+                if !pkg.is_empty() { self.foreground_package_seen = Some(pkg); }
+                self.foreground_activity = x.clone();
+                self.last_event = format!("open {x}");
+            }
+            Event::Drawn(x) => {
+                self.drawn_activity = x.clone();
+                let pkg = ai_explore::package_of(x);
+                if !pkg.is_empty() {
+                    self.foreground_package_seen = Some(pkg.clone());
+                    self.foreground_activity = x.clone();
+                    self.home = pkg == "id.tinydroid.home";
+                }
+                self.last_event = format!("drawn {x}");
+            }
+            Event::Idle(x) => {
+                self.idle_activity = x.clone();
+                let pkg = ai_explore::package_of(x);
+                if !pkg.is_empty() {
+                    self.foreground_package_seen = Some(pkg.clone());
+                    if self.foreground_activity.is_empty() { self.foreground_activity = x.clone(); }
+                    self.home = pkg == "id.tinydroid.home";
+                }
+                self.last_event = format!("idle {x}");
+            }
+            Event::Crash(x) => self.note_crash(x),
+            Event::Keyboard(b) => self.last_event = format!("keyboard {b}"),
+            Event::Other(x) => {
+                if !x.starts_with("ai-view ") && !x.starts_with("spots ") {
+                    self.last_event = x.chars().take(160).collect();
+                }
+            }
         }
     }
+    pub fn foreground(&self) -> String {
+        if !self.foreground_activity.is_empty() { return self.foreground_activity.clone(); }
+        self.foreground_package_seen.clone().unwrap_or_default()
+    }
+    pub fn diagnostics(&self) -> String {
+        format!(
+            "foreground={:?} drawn={:?} idle={:?} home={} frame_seq={} held={} serve_age_ms={} serve_frames={} serve_ready={} last={:?}",
+            self.foreground(), self.drawn_activity, self.idle_activity, self.home,
+            self.frame_seq, self.screen_held,
+            self.serve_frame_age_ms.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+            self.serve_frames,
+            if self.serve_ready.is_empty() { "unknown" } else { &self.serve_ready },
+            self.last_event,
+        )
+    }
+}
+fn signal(config: &Config) -> RunSignal {
+    config.run_signal.as_ref().map(|s| s.lock().unwrap().clone()).unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -556,6 +644,7 @@ fn pace_delay(since_last: Duration, min_interval: Duration) -> Duration {
 /// builds can take several seconds before grab() returns anything; the old
 /// 2s budget killed the run right after Open with an empty tree.
 const CAPTURE_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_LAUNCH_TIMEOUT_SECS: u64 = 30;
 
 /// Grayscale thumbnail signature of a frame: cheap to diff at watcher fps
 /// without keeping full frames. 32x32 box-averaged luminance.
@@ -793,11 +882,56 @@ struct CapturedScreen {
     clean_pixels: Vec<u32>,
     width: usize,
     height: usize,
+    frame_seq: u32,
+    meaningful: bool,
 }
 
+fn frame_meaningful(tiles: &TileSignature) -> bool {
+    // Below the status bar: a blank/status-only frame has near-uniform
+    // tiles; real app content (even a splash logo + text) does not.
+    let mut active = 0usize;
+    let mut means = Vec::new();
+    for (idx, cell) in tiles.cells.iter().enumerate() {
+        let row = idx / TILE_COLS;
+        if row < 3 || row >= TILE_ROWS - 1 { continue; }
+        means.push(cell.mean as i32);
+        if cell.edge >= 10 || cell.contrast >= 10 { active += 1; }
+    }
+    if active >= 8 { return true; }
+    if means.is_empty() { return false; }
+    let avg = means.iter().sum::<i32>() / means.len() as i32;
+    means.iter().filter(|m| (**m - avg).abs() >= 24).count() >= 12
+}
+fn signature_meaningful(sig: &[u8]) -> bool {
+    if sig.len() < 32 * 32 { return false; }
+    let mut active = 0usize;
+    let mut vals = Vec::new();
+    for row in 3..31 {
+        for col in 0..32 {
+            let v = sig[row * 32 + col] as i32;
+            vals.push(v);
+            let right = if col + 1 < 32 { sig[row * 32 + col + 1] as i32 } else { v };
+            let down = sig[(row + 1) * 32 + col] as i32;
+            if (v - right).abs() >= 18 || (v - down).abs() >= 18 { active += 1; }
+        }
+    }
+    if active >= 24 { return true; }
+    let avg = vals.iter().sum::<i32>() / vals.len().max(1) as i32;
+    vals.iter().filter(|v| (**v - avg).abs() >= 28).count() >= 40
+}
+fn masked_tile_hash(tiles: &TileSignature) -> String {
+    let body = tiles.cells.iter().enumerate()
+        .filter(|(idx, _)| { let row = idx / TILE_COLS; (3..TILE_ROWS - 1).contains(&row) })
+        .map(|(_, c)| format!("{},{},{}", c.mean / 8, c.edge / 8, c.contrast / 8))
+        .collect::<Vec<_>>().join(";");
+    hash_text(&body)
+}
 fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), tree: &str, config: &Config) -> Result<CapturedScreen, String> {
+    capture_screenshot_timeout(m, settle, tree, config, CAPTURE_TIMEOUT_SECS)
+}
+fn capture_screenshot_timeout(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), tree: &str, config: &Config, timeout_secs: u64) -> Result<CapturedScreen, String> {
     let started = Instant::now();
-    let first_deadline = started + Duration::from_secs(CAPTURE_TIMEOUT_SECS.max(config.watcher_max_wait_ms / 1000));
+    let first_deadline = started + Duration::from_secs(timeout_secs.max(CAPTURE_TIMEOUT_SECS).max(config.watcher_max_wait_ms / 1000));
     let interval = watcher_interval_ms(config.watcher_fps);
     let mut attempts = 0usize;
     let mut frames = 0usize;
@@ -823,13 +957,18 @@ fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64
                 }
                 let stable_for = stable_since.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
                 let waited_ms = started.elapsed().as_millis() as u64;
-                if frames >= 2 && stable_for >= config.watcher_stable_ms {
-                    eprintln!("AI watcher: stable keyframe after {:.1}s frames={frames} changed={changed_frames} diff={:.2}% phash={:016x} (fps={} threshold={:.2}% stable={}ms)", started.elapsed().as_secs_f64(), diff.unwrap_or(0.0), frame_phash(&sig), config.watcher_fps, config.watcher_threshold_pct, config.watcher_stable_ms);
+                let meaningful = signature_meaningful(&sig);
+                if frames >= 2 && stable_for >= config.watcher_stable_ms && (meaningful || Instant::now() >= first_deadline) {
+                    eprintln!("AI watcher: stable keyframe after {:.1}s frames={frames} changed={changed_frames} diff={:.2}% phash={:016x} meaningful={meaningful} frame_seq={} (fps={} threshold={:.2}% stable={}ms)", started.elapsed().as_secs_f64(), diff.unwrap_or(0.0), frame_phash(&sig), m.screen_seq(), config.watcher_fps, config.watcher_threshold_pct, config.watcher_stable_ms);
                     break p;
                 }
-                if waited_ms >= config.watcher_max_wait_ms && frames >= 2 {
-                    eprintln!("AI watcher: max_wait {}ms reached, sending latest keyframe frames={frames} changed={changed_frames} diff={:.2}% phash={:016x}", config.watcher_max_wait_ms, diff.unwrap_or(0.0), frame_phash(&sig));
+                if waited_ms >= config.watcher_max_wait_ms && frames >= 2 && (meaningful || Instant::now() >= first_deadline) {
+                    eprintln!("AI watcher: max_wait {}ms reached, sending latest keyframe frames={frames} changed={changed_frames} diff={:.2}% phash={:016x} meaningful={meaningful} frame_seq={}", config.watcher_max_wait_ms, diff.unwrap_or(0.0), frame_phash(&sig), m.screen_seq());
                     break p;
+                }
+                if !meaningful && started.elapsed().as_secs() >= last_log + 2 {
+                    last_log = started.elapsed().as_secs();
+                    eprintln!("AI capture: waiting for meaningful frame {}s frame_seq={} {} (blank/status-only pixels are not a screen yet)", last_log, m.screen_seq(), signal(config).diagnostics());
                 }
                 prev_sig = Some(sig);
                 settle(m, interval, false);
@@ -840,7 +979,7 @@ fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64
                     return Err(format!("screenshot capture failed after {:.1}s: grab() returned no frame in {attempts} attempts (size={w}x{h}, tree_empty={}, tree_bytes={}); app may still be launching or not drawing", started.elapsed().as_secs_f64(), tree.is_empty(), tree.len()));
                 }
                 let waited = started.elapsed().as_secs();
-                if waited >= last_log + 2 { last_log = waited; let (w, h) = m.size(); eprintln!("AI capture: waiting for first frame {waited}s (size={w}x{h} tree_empty={} attempts={attempts})", tree.is_empty()); }
+                if waited >= last_log + 2 { last_log = waited; let (w, h) = m.size(); eprintln!("AI capture: waiting for first frame {waited}s (size={w}x{h} tree_empty={} attempts={attempts} frame_seq={} {})", tree.is_empty(), m.screen_seq(), signal(config).diagnostics()); }
                 settle(m, 100, false);
             }
         }
@@ -855,9 +994,10 @@ fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64
     let clean_pixels = pixels.clone();
     overlay_clickables(w as usize, h as usize, &mut pixels, tree);
     let (sw, sh, jpeg) = encode_sized(&pixels, w as usize, h as usize, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes);
-    eprintln!("AI screenshot: {w}x{h} -> {sw}x{sh} jpeg_bytes={} capture_wait={:.1}s attempts={attempts} watcher_frames={frames}", jpeg.len(), started.elapsed().as_secs_f64());
+    let meaningful = frame_meaningful(&tiles);
+    eprintln!("AI screenshot: {w}x{h} -> {sw}x{sh} jpeg_bytes={} capture_wait={:.1}s attempts={attempts} watcher_frames={frames} frame_seq={} meaningful={meaningful} {}", jpeg.len(), started.elapsed().as_secs_f64(), m.screen_seq(), signal(config).diagnostics());
     if jpeg.is_empty() { return Err(format!("screenshot capture failed: JPEG encode produced 0 bytes for {w}x{h}")); }
-    Ok(CapturedScreen { scaled_width: sw, scaled_height: sh, jpeg, signature: sig, tiles, clean_pixels, width: w as usize, height: h as usize })
+    Ok(CapturedScreen { scaled_width: sw, scaled_height: sh, jpeg, signature: sig, tiles, clean_pixels, width: w as usize, height: h as usize, frame_seq: m.screen_seq(), meaningful })
 }
 
 /// Run state that must survive the process re-exec when an app Opens
@@ -1049,6 +1189,26 @@ fn run_ocr_on_frame(config: &Config, pixels: &[u32], width: usize, height: usize
     }
 }
 
+/// OCR in a worker thread while the VM/serve keep pumping: tesseract can
+/// take seconds, and blocking here froze the visible UI and frame updates.
+fn run_ocr_on_frame_settling(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), config: &Config, pixels: &[u32], width: usize, height: usize, warned: &mut bool) -> Result<OcrOutcome, String> {
+    let cfg = config.clone();
+    let pixels = pixels.to_vec();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut w = false;
+        let result = run_ocr_on_frame(&cfg, &pixels, width, height, &mut w);
+        let _ = tx.send((result, w));
+    });
+    loop {
+        match rx.try_recv() {
+            Ok((result, w)) => { if w { *warned = true; } return result; }
+            Err(mpsc::TryRecvError::Empty) => settle(m, 50, false),
+            Err(mpsc::TryRecvError::Disconnected) => return Err("AI OCR worker disconnected".into()),
+        }
+    }
+}
+
 /// Replay assertions have no LLM screenshot step, so capture one stable
 /// keyframe and OCR it when tree text cannot settle the assertion.
 fn ocr_for_replay(
@@ -1062,11 +1222,13 @@ fn ocr_for_replay(
     if config.ocr_mode == OcrMode::Off { return Ok(None); }
     let captured = capture_screenshot(m, settle, tree, config)?;
     let _ = view_buffer;
-    Ok(run_ocr_on_frame(config, &captured.clean_pixels, captured.width, captured.height, warned)?.result().cloned())
+    Ok(run_ocr_on_frame_settling(m, settle, config, &captured.clean_pixels, captured.width, captured.height, warned)?.result().cloned())
 }
 
 
 fn ensure_current_ocr(
+    m: &mut Machine,
+    settle: &mut impl FnMut(&mut Machine, u64, bool),
     config: &Config,
     current_ocr: &mut Option<OcrResult>,
     current_frame: &Option<(Vec<u32>, usize, usize)>,
@@ -1074,7 +1236,7 @@ fn ensure_current_ocr(
 ) -> Result<(), String> {
     if current_ocr.is_some() || config.ocr_mode == OcrMode::Off { return Ok(()); }
     if let Some((pixels, width, height)) = current_frame {
-        let outcome = run_ocr_on_frame(config, pixels, *width, *height, warned)?;
+        let outcome = run_ocr_on_frame_settling(m, settle, config, pixels, *width, *height, warned)?;
         *current_ocr = outcome.result().cloned();
     }
     Ok(())
@@ -1142,8 +1304,35 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     }
     if let Some(package) = &config.package {
         if package.is_empty() { return Err("--ai-package cannot be empty".into()); }
-        m.tell("Ltinydroid/Look;", "app(Ljava/lang/String;)V", package);
-        settle(m, 1500, false);
+        let timeout = config.launch_timeout_secs.max(DEFAULT_LAUNCH_TIMEOUT_SECS);
+        let started = Instant::now();
+        settle(m, 800, false);
+        let mut tells = 0u32;
+        let mut last_tell: Option<Instant> = None;
+        loop {
+            let sig = signal(config);
+            if ai_explore::foreground_is_target(&sig.foreground(), package)
+                || ai_explore::foreground_is_target(&sig.drawn_activity, package) {
+                eprintln!("AI launch: {package} foreground {}", sig.diagnostics());
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(timeout) {
+                return Err(format!("AI launch failed: {package} never became foreground within {timeout}s ({})", sig.diagnostics()));
+            }
+            if last_tell.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+                tells += 1;
+                last_tell = Some(Instant::now());
+                eprintln!("AI launch: launching package {package} tell {tells} {}", sig.diagnostics());
+                m.tell("Ltinydroid/Look;", "app(Ljava/lang/String;)V", package);
+            }
+            if started.elapsed().as_secs() % 2 == 0 {
+                eprintln!("AI launch: waiting foreground {package} {}s/{timeout}s {}", started.elapsed().as_secs(), signal(config).diagnostics());
+            }
+            settle(m, 500, false);
+        }
+    } else if resumed.is_some() {
+        eprintln!("AI resume: waiting for app first meaningful frame (launch timeout {}s) {}", config.launch_timeout_secs.max(DEFAULT_LAUNCH_TIMEOUT_SECS), signal(config).diagnostics());
+        settle(m, 500, false);
     }
     let start = Instant::now() - Duration::from_millis(resumed.as_ref().map(|st| st.elapsed_ms).unwrap_or(0));
     let timeout = Duration::from_secs(config.timeout_secs.clamp(30, 1800));
@@ -1204,7 +1393,10 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         let mut current_ocr: Option<OcrResult> = None;
         let mut current_frame: Option<(Vec<u32>, usize, usize)> = None;
         let mut current_important;
-        match capture_screenshot(m, settle, &tree, config) {
+        let capture_timeout = if step == first_step && (resumed.is_some() || config.package.is_some()) {
+            config.launch_timeout_secs.max(DEFAULT_LAUNCH_TIMEOUT_SECS)
+        } else { CAPTURE_TIMEOUT_SECS };
+        match capture_screenshot_timeout(m, settle, &tree, config, capture_timeout) {
             Ok(captured) => {
                 let first_screen = last_sent.is_none();
                 let global_diff = last_sent.as_ref().map(|prev| frame_diff_pct(&prev.signature, &captured.signature));
@@ -1230,7 +1422,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 } else if let Some(message) = &ocr_unavailable_cached {
                     OcrOutcome::Unavailable(message.clone())
                 } else {
-                    let outcome = run_ocr_on_frame(config, &captured.clean_pixels, captured.width, captured.height, &mut ocr_warned)?;
+                    let outcome = run_ocr_on_frame_settling(m, settle, config, &captured.clean_pixels, captured.width, captured.height, &mut ocr_warned)?;
                     if let OcrOutcome::Unavailable(message) = &outcome {
                         ocr_unavailable_cached = Some(message.clone());
                     }
@@ -1377,7 +1569,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         match &action {
             Action::AssertText(text) => {
                 if !ai_ocr::text_contains(&tree_fp.normalized_text, text) {
-                    ensure_current_ocr(config, &mut current_ocr, &current_frame, &mut ocr_warned)?;
+                    ensure_current_ocr(m, settle, config, &mut current_ocr, &current_frame, &mut ocr_warned)?;
                 }
                 if !(ai_ocr::text_contains(&tree_fp.normalized_text, text) || current_ocr.as_ref().is_some_and(|ocr| ocr.contains(text))) { let failure = format!("assert_text failed: {text:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); }
             }
@@ -1385,7 +1577,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             Action::AssertGone(id) => {
                 let tree_present = targets.get(id).is_some_and(|target| target.enabled) || ai_ocr::text_contains(&tree_fp.normalized_text, id);
                 if !tree_present && ai_ocr::normalize_text(id).len() >= 3 {
-                    ensure_current_ocr(config, &mut current_ocr, &current_frame, &mut ocr_warned)?;
+                    ensure_current_ocr(m, settle, config, &mut current_ocr, &current_frame, &mut ocr_warned)?;
                 }
                 if tree_present || (ai_ocr::normalize_text(id).len() >= 3 && current_ocr.as_ref().is_some_and(|ocr| ocr.contains(id))) { let failure = format!("assert_gone failed: {id:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); }
             }
@@ -1560,14 +1752,51 @@ struct ScreenObs {
     tree: String,
     ocr: Option<OcrResult>,
     fingerprint: String,
+    template_key: String,
+    labels: Vec<String>,
     title: String,
     tree_empty: bool,
     tree_text: String,
     ocr_text: String,
+    foreground: String,
+    launcher: bool,
+    meaningful: bool,
     captured: CapturedScreen,
 }
 impl ScreenObs {
     fn all_text(&self) -> String { format!("{} {}", self.tree_text, self.ocr_text) }
+    fn match_id(&self, graph: &Graph) -> Option<String> {
+        graph.matching_node(&self.fingerprint, &self.template_key, &self.labels).map(|n| n.id.clone())
+    }
+    fn is_target(&self, package: &str) -> bool {
+        !self.launcher && self.meaningful
+            && (package.is_empty() || ai_explore::foreground_is_target(&self.foreground, package)
+                || ai_explore::package_of(&self.foreground).is_empty())
+    }
+}
+
+fn masked_tree_hash(tree: &str, height: usize) -> String {
+    let mut entries = Vec::new();
+    for line in tree.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.splitn(8, '\t').collect();
+        if f.len() == 8 {
+            let top: f32 = f[2].parse().unwrap_or(0.);
+            if top < height as f32 * 0.045 { continue; }
+            let label = ai_explore::mask_volatile_text(f[7]);
+            if ai_explore::volatile_label(f[7]) { continue; }
+            entries.push(format!("{}|{}|{}|{}|{}|{}|{}", f[1], f[2], f[3], f[4], f[5], f[6], label));
+        }
+    }
+    entries.sort();
+    hash_text(&entries.join("\n"))
+}
+fn masked_ocr_hash(ocr: Option<&OcrResult>, height: usize) -> String {
+    let Some(ocr) = ocr else { return "none".into() };
+    let parts: Vec<String> = ocr.words.iter()
+        .filter(|w| w.top as f32 >= height as f32 * 0.045 && !ai_explore::volatile_label(&w.text))
+        .map(|w| format!("{}@{},{}", ai_explore::mask_volatile_text(&w.text), w.left.div_euclid(24), w.top.div_euclid(24)))
+        .collect();
+    hash_text(&parts.join("|"))
 }
 
 struct Explorer {
@@ -1603,61 +1832,75 @@ impl Explorer {
         let _ = std::fs::write(self.dir.join("report.html"), ai_explore::report_html(&self.graph, &self.settings));
     }
     fn save_frame(&self, obs: &ScreenObs, rel: &str) {
-        // Clean pixels (no overlay): the report frame is evidence, and OCR
-        // boxes in graph.json line up with what the user sees.
         let (_, _, jpeg) = encode_sized(&obs.captured.clean_pixels, obs.captured.width, obs.captured.height, 720, 55, 160 * 1024);
         if !jpeg.is_empty() { let _ = std::fs::write(self.dir.join(rel), jpeg); }
     }
     fn capture(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config) -> Result<ScreenObs, String> {
+        self.capture_timeout(m, settle, view_buffer, config, CAPTURE_TIMEOUT_SECS)
+    }
+    fn capture_timeout(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config, timeout_secs: u64) -> Result<ScreenObs, String> {
         let tree = capture_tree(m, settle, view_buffer);
-        let captured = capture_screenshot(m, settle, &tree, config)?;
-        // Exploration forces OCR in auto/on/required: canvas apps have an
-        // empty tree, and OCR words/boxes are their only edges.
+        let captured = capture_screenshot_timeout(m, settle, &tree, config, timeout_secs)?;
         let ocr = if config.ocr_mode == OcrMode::Off {
             None
         } else {
-            run_ocr_on_frame(config, &captured.clean_pixels, captured.width, captured.height, &mut self.ocr_warned)?.result().cloned()
+            run_ocr_on_frame_settling(m, settle, config, &captured.clean_pixels, captured.width, captured.height, &mut self.ocr_warned)?.result().cloned()
         };
         let tree_fp = tree_fingerprint(&tree);
-        let ocr_token = ocr.as_ref().map(|o| o.hash.clone()).unwrap_or_else(|| "none".into());
-        let fingerprint = screen_fingerprint(&tree_fp.hash, &ocr_token, &captured.tiles.hash, frame_phash(&captured.signature));
+        let fingerprint = screen_fingerprint(
+            &masked_tree_hash(&tree, captured.height),
+            &masked_ocr_hash(ocr.as_ref(), captured.height),
+            &masked_tile_hash(&captured.tiles),
+            frame_phash(&captured.signature),
+        );
         let tree_labels: Vec<String> = tree.lines().filter_map(|line| {
             let f: Vec<&str> = line.splitn(8, '\t').collect();
             (f.len() == 8 && !f[7].trim().is_empty() && f[7].trim() != "[redacted]").then(|| f[7].trim().to_string())
         }).collect();
         let title = ai_explore::title_guess(&tree_labels, ocr.as_ref(), &self.graph.label);
-        eprintln!("AI explore capture: title={title:?} tree_empty={} ocr={} fingerprint={}",
-            tree.trim().is_empty(),
+        let candidates = ai_explore::discover_edges(&tree, ocr.as_ref(), captured.width, captured.height, &self.settings);
+        let labels: Vec<String> = candidates.iter().map(|c| c.label.clone()).collect();
+        let tree_empty = tree.trim().is_empty();
+        let template_key = ai_explore::template_key(&title, &labels, tree_empty);
+        let sig = signal(config);
+        let foreground = sig.foreground();
+        let all_text = format!("{} {}", tree_fp.normalized_text, ocr.as_ref().map(|o| o.normalized.as_str()).unwrap_or(""));
+        let launcher = sig.home || ai_explore::launcher_like(&all_text, &foreground);
+        let meaningful = captured.meaningful
+            && (!ai_explore::meaningful_text(&all_text).is_empty() || !labels.is_empty() || !tree_empty);
+        eprintln!("AI explore capture: title={title:?} tree_empty={tree_empty} ocr={} fingerprint={} template={} launcher={launcher} meaningful={meaningful} frame_seq={} {}",
             ocr.as_ref().map(|o| format!("ok:{}", &o.hash[..8.min(o.hash.len())])).unwrap_or_else(|| "off".into()),
-            &fingerprint[..12.min(fingerprint.len())]);
+            &fingerprint[..12.min(fingerprint.len())],
+            &template_key[..12.min(template_key.len())],
+            captured.frame_seq, sig.diagnostics());
         Ok(ScreenObs {
-            tree_empty: tree.trim().is_empty(),
+            tree_empty,
             tree_text: tree_fp.normalized_text.chars().take(600).collect(),
             ocr_text: ocr.as_ref().map(|o| o.normalized.chars().take(600).collect()).unwrap_or_default(),
-            tree, ocr, fingerprint, title, captured,
+            tree, ocr, fingerprint, template_key, labels, title,
+            foreground, launcher, meaningful, captured,
         })
     }
-    /// Dedupe by exact fingerprint; returns (node id, is_new).
+    /// Dedupe by masked fingerprint, then template + label similarity.
     fn ensure_node(&mut self, obs: &ScreenObs, depth: usize, external: bool, controls: &Controls) -> (String, bool) {
-        if let Some(existing) = self.graph.node_by_fingerprint(&obs.fingerprint).map(|n| n.id.clone()) {
+        if let Some(existing) = obs.match_id(&self.graph) {
             if let Some(node) = self.graph.node_mut(&existing) {
                 node.visit_count += 1;
                 if depth < node.depth { node.depth = depth; }
+                if node.labels.is_empty() { node.labels = obs.labels.join("|"); }
             }
             return (existing, false);
         }
         let id = self.graph.next_node_id();
-        let candidates = ai_explore::discover_edges(&obs.tree, obs.ocr.as_ref(), obs.captured.width, obs.captured.height, &self.settings);
-        let labels: Vec<String> = candidates.iter().map(|c| c.label.clone()).collect();
         let screenshot = format!("nodes/{id}.jpg");
         self.save_frame(obs, &screenshot);
         let node = NodeRecord {
             id: id.clone(),
             fingerprint: obs.fingerprint.clone(),
-            template_key: ai_explore::template_key(&obs.title, &labels, obs.tree_empty),
+            template_key: obs.template_key.clone(),
             title: obs.title.clone(),
-            package: self.graph.package.clone(),
-            activity: String::new(),
+            package: ai_explore::package_of(&obs.foreground),
+            activity: obs.foreground.clone(),
             depth,
             screenshot: screenshot.clone(),
             tree_empty: obs.tree_empty,
@@ -1667,11 +1910,12 @@ impl Explorer {
             visit_count: 1,
             edges_discovered: false,
             external,
+            labels: obs.labels.join("|"),
         };
         self.memory.record_explore_node(&self.dir.to_string_lossy(), &node.id, &node.fingerprint, &node.template_key, &node.title, node.depth, &screenshot);
         self.memory.record("screen", &format!("explore {} {} depth={} tree_empty={}", node.id, node.title, node.depth, node.tree_empty));
         self.graph.nodes.push(node);
-        self.event(controls, "node", &format!("{id} {:?} depth={depth} tree_empty={} external={external}", obs.title, obs.tree_empty));
+        self.event(controls, "node", &format!("{id} {:?} depth={depth} tree_empty={} external={external} foreground={:?}", obs.title, obs.tree_empty, obs.foreground));
         (id, true)
     }
     fn discover(&mut self, node_id: &str, obs: &ScreenObs, controls: &Controls) {
@@ -1754,94 +1998,163 @@ impl Explorer {
         let _ = execute(m, &Action::Key(4), settle);
         settle(m, 400, false);
     }
-    /// Navigate to a known node's screen: explored-edge route first, then
-    /// Android Back, then replay the recorded path from the root.
-    fn navigate(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config, target: &str, mut obs: Option<ScreenObs>, controls: &Controls) -> Result<Option<ScreenObs>, String> {
-        for _attempt in 0..3 {
-            let current = match obs.take() {
-                Some(o) => o,
-                None => self.capture(m, settle, view_buffer, config)?,
-            };
-            if let Some(node) = self.graph.node_by_fingerprint(&current.fingerprint).map(|n| n.id.clone()) {
-                self.graph.current_node = node.clone();
-                if node == target { return Ok(Some(current)); }
-                if let Some(route) = self.graph.route(&node, target) {
-                    let mut ok = true;
-                    let mut last = current;
-                    for edge_id in route {
-                        let Some(edge) = self.graph.edge(&edge_id).cloned() else { ok = false; break };
-                        self.event(controls, "navigate", &format!("{} {:?} -> {}", edge.id, edge.label, edge.to.as_deref().unwrap_or("?")));
-                        self.refresh_selector(&edge_id, &last);
-                        let action = self.graph.edge(&edge_id).map(|e| e.action_json.clone()).unwrap_or(edge.action_json);
-                        if self.run_action(m, settle, &action).is_err() { ok = false; break; }
-                        last = self.capture(m, settle, view_buffer, config)?;
-                        match self.graph.node_by_fingerprint(&last.fingerprint).map(|n| n.id.clone()) {
-                            Some(id) => {
-                                self.graph.current_node = id.clone();
-                                if id == target { return Ok(Some(last)); }
-                                if Some(&id) != edge.to.as_ref() { ok = false; break; }
-                            }
-                            None => { ok = false; break; }
-                        }
-                    }
-                    if ok { return Ok(Some(last)); }
-                    obs = Some(last);
-                    continue;
+    fn follow_path(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config, path: &[String], mut last: ScreenObs, target: &str, controls: &Controls) -> Result<(bool, ScreenObs), String> {
+        for edge_id in path {
+            let Some(edge) = self.graph.edge(edge_id).cloned() else { return Ok((false, last)) };
+            self.event(controls, "navigate", &format!("{} {:?} -> {}", edge.id, edge.label, edge.to.as_deref().unwrap_or("?")));
+            self.refresh_selector(edge_id, &last);
+            let action = self.graph.edge(edge_id).map(|e| e.action_json.clone()).unwrap_or(edge.action_json);
+            if self.run_action(m, settle, &action).is_err() { return Ok((false, last)); }
+            last = self.capture(m, settle, view_buffer, config)?;
+            match last.match_id(&self.graph) {
+                Some(id) => {
+                    self.graph.current_node = id.clone();
+                    if id == target { return Ok((true, last)); }
+                    if Some(&id) != edge.to.as_ref() { return Ok((false, last)); }
                 }
+                None => return Ok((false, last)),
             }
-            // Back toward the root, checking identity after each press.
-            let root = self.graph.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
-            let mut reached_root = false;
-            for _ in 0..8 {
-                self.back(m, settle, controls, &format!("return to {target}"));
-                let after = self.capture(m, settle, view_buffer, config)?;
-                match self.graph.node_by_fingerprint(&after.fingerprint).map(|n| n.id.clone()) {
-                    Some(id) if id == target => { self.graph.current_node = id; return Ok(Some(after)); }
-                    Some(id) if id == root => { self.graph.current_node = id; reached_root = true; obs = Some(after); break; }
-                    Some(id) => { self.graph.current_node = id; obs = Some(after); }
-                    None => { obs = Some(after); }
-                }
-            }
-            if reached_root {
-                if target == root { return Ok(obs); }
-                if let Some(path) = self.graph.path_from_root(target) {
-                    self.event(controls, "recovery", &format!("replaying {} recorded edge(s) from root to {target}", path.len()));
-                    let mut last = match obs.take() { Some(o) => o, None => self.capture(m, settle, view_buffer, config)? };
-                    let mut ok = true;
-                    for edge_id in path {
-                        let Some(edge) = self.graph.edge(&edge_id).cloned() else { ok = false; break };
-                        self.refresh_selector(&edge_id, &last);
-                        let action = self.graph.edge(&edge_id).map(|e| e.action_json.clone()).unwrap_or(edge.action_json.clone());
-                        if self.run_action(m, settle, &action).is_err() { ok = false; break; }
-                        last = self.capture(m, settle, view_buffer, config)?;
-                        match self.graph.node_by_fingerprint(&last.fingerprint).map(|n| n.id.clone()) {
-                            Some(id) => {
-                                self.graph.current_node = id.clone();
-                                if id == target { return Ok(Some(last)); }
-                                if Some(&id) != edge.to.as_ref() { ok = false; break; }
-                            }
-                            None => { ok = false; break; }
-                        }
-                    }
-                    if ok { return Ok(Some(last)); }
-                    obs = Some(last);
-                    continue;
-                }
-            }
-            // Last resort: relaunch the package; the re-exec resumes the
-            // graph and the frontier edge is retried from the root screen.
-            if !self.graph.package.is_empty() && self.graph.package.contains('.') {
-                self.event(controls, "recovery", &format!("relaunching {} to recover", self.graph.package));
-                self.graph.pending_edge = "__recover__".into();
-                self.persist();
-                m.tell("Ltinydroid/Look;", "app(Ljava/lang/String;)V", &self.graph.package.clone());
-                settle(m, 1500, false);
-                self.graph.pending_edge.clear();
-                obs = None;
+        }
+        Ok((last.match_id(&self.graph).as_deref() == Some(target), last))
+    }
+    /// Launch/wait until the target app is foreground AND its pixels are
+    /// on screen. Rejects launcher/status-only captures; retries the
+    /// package tell, because a tell sent before home finished drawing
+    /// can be lost (the Wed 30 Dec launcher-root bug).
+    fn wait_target(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config, controls: &Controls, why: &str) -> Result<Option<ScreenObs>, String> {
+        let package = self.graph.package.clone();
+        let timeout = self.settings.launch_timeout_secs.max(5);
+        let started = Instant::now();
+        settle(m, 800, false);
+        let mut tells = 0u32;
+        let mut last_tell: Option<Instant> = None;
+        let mut last_log = 0u64;
+        loop {
+            let sig = signal(config);
+            let foreground_target = ai_explore::foreground_is_target(&sig.foreground(), &package)
+                || ai_explore::foreground_is_target(&sig.drawn_activity, &package);
+            if !package.is_empty() && !foreground_target
+                && last_tell.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+                tells += 1;
+                last_tell = Some(Instant::now());
+                eprintln!("AI explore: launching package {package} ({why}, tell {tells}) {}", sig.diagnostics());
+                self.event(controls, "launch", &format!("launching package {package} ({why}, tell {tells})"));
+                m.tell("Ltinydroid/Look;", "app(Ljava/lang/String;)V", &package);
+                settle(m, 600, false);
                 continue;
             }
-            break;
+            let elapsed = started.elapsed().as_secs();
+            if elapsed >= last_log + 2 || elapsed == 0 {
+                last_log = elapsed;
+                eprintln!("AI explore: waiting foreground {package} {elapsed}s/{timeout}s {}", signal(config).diagnostics());
+            }
+            if foreground_target || package.is_empty() || elapsed >= 6 {
+                let remaining = timeout.saturating_sub(elapsed).max(5);
+                match self.capture_timeout(m, settle, view_buffer, config, remaining.min(15)) {
+                    Ok(obs) => {
+                        if obs.is_target(&package) {
+                            eprintln!("AI explore: target screen accepted title={:?} foreground={:?} frame_seq={}", obs.title, obs.foreground, obs.captured.frame_seq);
+                            return Ok(Some(obs));
+                        }
+                        eprintln!("AI explore: root rejected title={:?} launcher={} meaningful={} foreground={:?} (not the target app screen; waiting/retrying)", obs.title, obs.launcher, obs.meaningful, obs.foreground);
+                        self.event(controls, "launch", &format!("rejected {:?} launcher={} meaningful={} foreground={:?}", obs.title, obs.launcher, obs.meaningful, obs.foreground));
+                    }
+                    Err(e) => eprintln!("AI explore: launch capture not ready: {e}"),
+                }
+            }
+            if started.elapsed() >= Duration::from_secs(timeout) {
+                eprintln!("AI explore: launch timeout after {timeout}s waiting for {package} {}", signal(config).diagnostics());
+                self.event(controls, "launch", &format!("launch timeout {timeout}s for {package}"));
+                return Ok(None);
+            }
+            settle(m, 500, false);
         }
+    }
+    /// Bounded navigation: route once, Back at most 3, replay once,
+    /// relaunch once. Never loops; failure returns None and the caller
+    /// marks the edge blocked and moves on.
+    fn navigate(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config, target: &str, obs: Option<ScreenObs>, controls: &Controls) -> Result<Option<ScreenObs>, String> {
+        let root = self.graph.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
+        let mut current = match obs {
+            Some(o) => o,
+            None => self.capture(m, settle, view_buffer, config)?,
+        };
+        let mut attempts = 0u32;
+        if let Some(id) = current.match_id(&self.graph) {
+            self.graph.current_node = id.clone();
+            if id == target {
+                eprintln!("AI explore recovery: already at {target} (template match), no Back needed");
+                return Ok(Some(current));
+            }
+            if let Some(route) = self.graph.route(&id, target) {
+                attempts += 1;
+                let (ok, last) = self.follow_path(m, settle, view_buffer, config, &route, current, target, controls)?;
+                current = last;
+                if ok { return Ok(Some(current)); }
+            }
+        }
+        // Back, bounded, and never repeatedly at launcher/root.
+        for i in 1..=3 {
+            if current.launcher {
+                eprintln!("AI explore recovery: at launcher, not pressing Back again (attempt {i})");
+                break;
+            }
+            if current.match_id(&self.graph).as_deref() == Some(root.as_str()) && target != root {
+                break;
+            }
+            attempts += 1;
+            self.back(m, settle, controls, &format!("return to {target}, attempt {i}/3"));
+            current = self.capture(m, settle, view_buffer, config)?;
+            if let Some(id) = current.match_id(&self.graph) {
+                self.graph.current_node = id.clone();
+                if id == target {
+                    eprintln!("AI explore recovery: template match at {target} after {i} Back press(es)");
+                    return Ok(Some(current));
+                }
+                if id == root { break; }
+            }
+            if current.launcher { break; }
+        }
+        // Replay from root once.
+        if target != root && current.match_id(&self.graph).as_deref() == Some(root.as_str()) {
+            if let Some(path) = self.graph.path_from_root(target) {
+                attempts += 1;
+                self.event(controls, "recovery", &format!("replaying {} recorded edge(s) from root to {target}", path.len()));
+                let (ok, last) = self.follow_path(m, settle, view_buffer, config, &path, current, target, controls)?;
+                current = last;
+                if ok { return Ok(Some(current)); }
+            }
+        }
+        // Relaunch once; resume knows the recovery target.
+        if !self.graph.package.is_empty() && self.graph.package.contains('.') {
+            attempts += 1;
+            self.event(controls, "recovery", &format!("relaunching {} to recover to {target} (attempt {attempts})", self.graph.package));
+            self.graph.pending_edge = "__recover__".into();
+            self.graph.recovery_target = target.to_string();
+            self.persist();
+            if let Some(obs) = self.wait_target(m, settle, view_buffer, config, controls, "recovery relaunch")? {
+                self.graph.pending_edge.clear();
+                self.graph.recovery_target.clear();
+                current = obs;
+                if let Some(id) = current.match_id(&self.graph) {
+                    self.graph.current_node = id.clone();
+                    if id == target { return Ok(Some(current)); }
+                    if id == root && target != root {
+                        if let Some(path) = self.graph.path_from_root(target) {
+                            let (ok, last) = self.follow_path(m, settle, view_buffer, config, &path, current, target, controls)?;
+                            if ok { return Ok(Some(last)); }
+                            current = last;
+                        }
+                    }
+                }
+            } else {
+                self.graph.pending_edge.clear();
+                self.graph.recovery_target.clear();
+            }
+        }
+        eprintln!("AI explore recovery: failed to reach {target} after {attempts} bounded attempt(s); marking blocked and continuing");
+        self.event(controls, "recovery", &format!("recovery failed for {target} after {attempts} attempt(s)"));
+        self.persist();
         Ok(None)
     }
     /// Classify the destination of the pending edge and record the result.
@@ -1858,27 +2171,27 @@ impl Explorer {
         let crash = signal.as_ref().and_then(|s| s.crash.clone());
         let seen = signal.and_then(|s| s.foreground_package_seen).unwrap_or_default();
         let package = self.graph.package.clone();
-        let external_seen = !seen.is_empty() && !package.is_empty()
-            && !seen.contains(&package)
-            && !seen.contains(package.rsplit('.').next().unwrap_or(&package));
-        let launcher = ai_ocr::normalize_text(&text).contains("open apk");
-        let same = source.as_ref().is_some_and(|n| n.fingerprint == obs.fingerprint);
+        let same = obs.match_id(&self.graph).as_deref() == Some(edge.from.as_str())
+            || source.as_ref().is_some_and(|n| n.template_key == obs.template_key
+                && ai_explore::label_similarity(&n.labels, &obs.labels) >= 0.5);
+        let external_seen = !same && (ai_explore::foreground_is_other(&obs.foreground, &package)
+            || (obs.launcher && source.as_ref().is_some_and(|n| !ai_explore::launcher_like(&format!("{} {}", n.tree_text, n.ocr_text), &n.activity))));
         let (status, result, to_node) = if crash.is_some() || ai_explore::crash_like(&text) {
             let (id, _) = self.ensure_node(obs, source_depth + 1, false, controls);
             if let Some(node) = self.graph.node_mut(&id) { node.edges_discovered = true; }
             self.memory.record("bug", &format!("explore crash after {:?} on {}: {}", edge.label, edge.from, crash.clone().unwrap_or_else(|| obs.title.clone())));
             (EdgeStatus::Crash, format!("crash: {}", crash.unwrap_or_else(|| obs.title.clone())), Some(id))
-        } else if external_seen || launcher {
+        } else if same {
+            (EdgeStatus::NoOp, format!("no_op: same_screen template match (foreground={:?})", obs.foreground), Some(edge.from.clone()))
+        } else if external_seen {
             let (id, _) = self.ensure_node(obs, source_depth + 1, true, controls);
             if let Some(node) = self.graph.node_mut(&id) { node.edges_discovered = true; }
             (EdgeStatus::External, format!("external: left the app ({})", if seen.is_empty() { obs.title.clone() } else { seen.clone() }), Some(id))
-        } else if same {
-            (EdgeStatus::NoOp, "no_op: screen unchanged".into(), Some(edge.from.clone()))
-        } else if self.graph.node_by_fingerprint(&obs.fingerprint).is_none()
+        } else if obs.match_id(&self.graph).is_none()
             && self.graph.nodes.len() >= self.settings.max_nodes {
             (EdgeStatus::Explored, "node_limit_reached: destination not recorded".into(), None)
         } else {
-            let known = self.graph.node_by_fingerprint(&obs.fingerprint).is_some();
+            let known = obs.match_id(&self.graph).is_some();
             let (id, _) = self.ensure_node(obs, source_depth + 1, false, controls);
             let dest_template = self.graph.node(&id).map(|n| n.template_key.clone()).unwrap_or_default();
             let kind = if ai_explore::keyboard_like(&obs.ocr_text) {
@@ -1969,54 +2282,108 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
         settings.max_actions, settings.safe_mode, dir.display()));
     ex.persist();
 
+    // Discard a poisoned old graph whose root is the launcher while a
+    // target package is specified: re-root in the app, keep the run folder.
+    if !package.is_empty() {
+        if let Some(root) = ex.graph.nodes.first().cloned() {
+            let root_launcher = ai_explore::launcher_like(&format!("{} {}", root.tree_text, root.ocr_text), &root.activity)
+                || root.package == "id.tinydroid.home";
+            if root_launcher {
+                eprintln!("AI explore: discarding launcher-rooted graph (root {:?}) and re-rooting in {package}", root.title);
+                ex.event(&controls, "launch", &format!("discarding launcher root {:?}; re-rooting in {package}", root.title));
+                ex.graph.nodes.clear();
+                ex.graph.edges.clear();
+                ex.graph.replay.clear();
+                ex.graph.current_node.clear();
+                ex.graph.pending_edge.clear();
+                ex.graph.actions = 0;
+                ex.graph.root_pending = true;
+            }
+        }
+        if ex.graph.package.is_empty() { ex.graph.package = package.clone(); }
+    }
     let mut obs: Option<ScreenObs> = None;
-    if ex.graph.nodes.is_empty() {
-        // Root screen: launch the package, tap the launcher icon, or take
-        // the current screen as node 0.
-        if !package.is_empty() {
+    if ex.graph.nodes.is_empty() || ex.graph.root_pending {
+        let root = if !package.is_empty() {
+            ex.graph.root_pending = true;
             ex.graph.pending_edge = "__launch__".into();
             ex.persist();
-            eprintln!("AI explore: launching package {package}");
-            m.tell("Ltinydroid/Look;", "app(Ljava/lang/String;)V", &package);
-            settle(m, 1500, false);
-            ex.graph.pending_edge.clear();
-        }
-        let mut root = ex.capture(m, settle, &view_buffer, config)?;
-        if package.is_empty() {
-            let candidates = ai_explore::discover_edges(&root.tree, root.ocr.as_ref(), root.captured.width, root.captured.height, &settings);
-            let wanted = ai_ocr::normalize_text(label);
-            if let Some(icon) = candidates.iter().find(|c| {
-                ai_ocr::normalize_text(&c.label) == wanted
-                    && ai_ocr::normalize_text(&root.title) != wanted
-            }) {
-                ex.event(&controls, "launch", &format!("tapping launcher icon {:?}", icon.label));
-                ex.graph.pending_edge = "__launch__".into();
-                ex.persist();
-                ex.run_action(m, settle, &icon.action_json.clone())?;
-                ex.graph.pending_edge.clear();
-                root = ex.capture(m, settle, &view_buffer, config)?;
+            match ex.wait_target(m, settle, &view_buffer, config, &controls, "root launch")? {
+                Some(obs) => obs,
+                None => {
+                    ex.graph.finished = true;
+                    ex.graph.summary = format!("explore launch failed: {package} never became the foreground meaningful screen within {}s; launcher was not explored. report {}/report.html", settings.launch_timeout_secs, dir.display());
+                    let summary = ex.graph.summary.clone();
+                    ex.event(&controls, "done", &summary);
+                    ex.persist();
+                    return Err(summary);
+                }
             }
-        }
+        } else {
+            let mut root = ex.capture(m, settle, &view_buffer, config)?;
+            if root.launcher {
+                let candidates = ai_explore::discover_edges(&root.tree, root.ocr.as_ref(), root.captured.width, root.captured.height, &settings);
+                let wanted = ai_ocr::normalize_text(label);
+                let icon = candidates.iter().find(|c| {
+                    let cand = ai_ocr::normalize_text(&c.label);
+                    cand == wanted || wanted.starts_with(&cand) && cand.len() >= 6
+                });
+                if let Some(icon) = icon {
+                    ex.event(&controls, "launch", &format!("tapping launcher icon {:?}", icon.label));
+                    ex.graph.pending_edge = "__launch__".into();
+                    ex.graph.root_pending = true;
+                    ex.persist();
+                    ex.run_action(m, settle, &icon.action_json.clone())?;
+                    // Wait for a meaningful non-launcher screen.
+                    let started = Instant::now();
+                    loop {
+                        root = ex.capture_timeout(m, settle, &view_buffer, config, settings.launch_timeout_secs)?;
+                        if !root.launcher && root.meaningful { break; }
+                        eprintln!("AI explore: root rejected after icon tap title={:?} launcher={} meaningful={}", root.title, root.launcher, root.meaningful);
+                        if started.elapsed() >= Duration::from_secs(settings.launch_timeout_secs) {
+                            return Err(format!("explore launch failed: {:?} icon tap never left the launcher", icon.label));
+                        }
+                        settle(m, 500, false);
+                    }
+                }
+            }
+            root
+        };
+        ex.graph.root_pending = false;
+        ex.graph.pending_edge.clear();
         if ex.graph.package.is_empty() {
-            if let Some(seen) = config.run_signal.as_ref().and_then(|s| s.lock().unwrap().foreground_package_seen.clone()) {
-                ex.graph.package = seen;
-            }
+            let seen = ai_explore::package_of(&root.foreground);
+            if !seen.is_empty() { ex.graph.package = seen; }
         }
+        eprintln!("AI explore: root accepted title={:?} foreground={:?} labels={:?}", root.title, root.foreground, root.labels);
+        ex.event(&controls, "launch", &format!("root accepted {:?} foreground={:?}", root.title, root.foreground));
         let (root_id, _) = ex.ensure_node(&root, 0, false, &controls);
         ex.graph.current_node = root_id.clone();
         ex.discover(&root_id, &root, &controls);
         obs = Some(root);
         ex.persist();
+    } else if ex.graph.pending_edge == "__recover__" {
+        let target = ex.graph.recovery_target.clone();
+        ex.graph.pending_edge.clear();
+        ex.graph.recovery_target.clear();
+        let current = if !package.is_empty() {
+            ex.wait_target(m, settle, &view_buffer, config, &controls, "recovery resume")?
+                .unwrap_or(ex.capture(m, settle, &view_buffer, config)?)
+        } else {
+            ex.capture(m, settle, &view_buffer, config)?
+        };
+        if let Some(id) = current.match_id(&ex.graph) { ex.graph.current_node = id; }
+        eprintln!("AI explore resume: recovery relaunch landed foreground={:?} current={} target={target}", current.foreground, ex.graph.current_node);
+        obs = Some(current);
+        ex.persist();
     } else if !ex.graph.pending_edge.is_empty() && !ex.graph.pending_edge.starts_with("__") {
-        // The re-exec happened mid-traversal (external app / relaunch):
-        // this screen is the pending edge's destination.
-        let after = ex.capture(m, settle, &view_buffer, config)?;
+        let after = ex.capture_timeout(m, settle, &view_buffer, config, settings.launch_timeout_secs)?;
         ex.complete_pending(&after, config, &controls);
         obs = Some(after);
     } else {
         ex.graph.pending_edge.clear();
         let current = ex.capture(m, settle, &view_buffer, config)?;
-        if let Some(id) = ex.graph.node_by_fingerprint(&current.fingerprint).map(|n| n.id.clone()) {
+        if let Some(id) = current.match_id(&ex.graph) {
             ex.graph.current_node = id;
         }
         obs = Some(current);
@@ -2044,7 +2411,7 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
         let current_id = ex.graph.current_node.clone();
         if !current_id.is_empty() && ex.graph.node(&current_id).is_some_and(|n| !n.edges_discovered && !n.external) {
             let current = match obs.take() {
-                Some(o) if ex.graph.node(&current_id).is_some_and(|n| n.fingerprint == o.fingerprint) => o,
+                Some(o) if o.match_id(&ex.graph).as_deref() == Some(current_id.as_str()) => o,
                 _ => ex.capture(m, settle, &view_buffer, config)?,
             };
             ex.discover(&current_id, &current, &controls);
@@ -2054,7 +2421,7 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
         let edge = ex.graph.edge(&edge_id).cloned().unwrap();
         // Get back to the edge's source screen first.
         let at_source = ex.graph.current_node == edge.from
-            && obs.as_ref().is_some_and(|o| ex.graph.node(&edge.from).is_some_and(|n| n.fingerprint == o.fingerprint));
+            && obs.as_ref().is_some_and(|o| o.match_id(&ex.graph).as_deref() == Some(edge.from.as_str()));
         if !at_source {
             match ex.navigate(m, settle, &view_buffer, config, &edge.from, obs.take(), &controls)? {
                 Some(o) => obs = Some(o),
@@ -2241,6 +2608,43 @@ mod tests {
         assert_eq!(watcher_interval_ms(100), 33);
     }
 
+
+    #[test]
+    fn status_only_frame_is_not_meaningful_but_app_content_is() {
+        let (w, h) = (720usize, 1280usize);
+        let mut status = vec![0xff10_1010; w * h];
+        for px in status.iter_mut().take(w * 60) { *px = 0xffff_ffff; }
+        assert!(!signature_meaningful(&frame_signature(&status, w, h)));
+        let mut app = status.clone();
+        for y in (200..1100).step_by(90) {
+            for dy in 0..30 { for x in 40..680 { app[(y + dy) * w + x] = 0xffff_ffff; } }
+        }
+        assert!(signature_meaningful(&frame_signature(&app, w, h)));
+        // Masked tile hash ignores the status rows entirely.
+        let mut status2 = app.clone();
+        for px in status2.iter_mut().take(w * 60) { *px = 0xff00_0000; }
+        assert_eq!(
+            masked_tile_hash(&tile_signature(&app, w, h)),
+            masked_tile_hash(&tile_signature(&status2, w, h)),
+        );
+    }
+
+    #[test]
+    fn run_signal_tracks_foreground_drawn_and_home() {
+        use tinydroid_core::machine::Event;
+        let mut sig = RunSignal::for_guest("");
+        assert!(sig.home);
+        sig.note_event(&Event::Drawn("com.example.contacts_manager/com.example.contacts_manager.MainActivity".into()));
+        assert!(!sig.home);
+        assert_eq!(sig.foreground_package_seen.as_deref(), Some("com.example.contacts_manager"));
+        assert!(sig.diagnostics().contains("MainActivity"));
+        sig.note_event(&Event::Home);
+        assert!(sig.home);
+        // Crash does not wipe foreground diagnostics.
+        sig.note_crash("boom");
+        assert!(sig.home);
+        assert_eq!(sig.crash.as_deref(), Some("boom"));
+    }
 
     #[test]
     fn tile_hash_detects_small_text_change_below_global_threshold() {

@@ -17,6 +17,9 @@ unlimited_tokens: false
 pacing_secs: 12
 
 timeout_secs: 600
+# How long to wait after launching an app for its first meaningful frame
+# (foreground activity drawn, not launcher/status-only pixels).
+launch_timeout_secs: 30
 max_steps: 40
 # settle_secs is the fixed wait after an action, used only when the
 # watcher below is disabled.
@@ -66,6 +69,7 @@ explore:
   allow_destructive: false
   allow_external: false
   scroll_edges: true
+  launch_timeout_secs: 30
 
 vision: true
 consent_screenshots: true

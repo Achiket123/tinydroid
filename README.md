@@ -76,7 +76,11 @@ Each run writes `runs/explore-<timestamp>-<app>/` with `graph.json`,
 screenshots under `nodes/` and before/after frames under `edges/`. Limits
 and safety live in the `explore:` section of `config.yaml` or the
 `--explore-*` flags (defaults: depth 4, nodes 50, actions 200, timeout
-600s). The serve panel shows live node/edge/coverage lines.
+600s, launch timeout 30s). With `--ai-package`, exploration waits for the
+target app's foreground activity to draw a meaningful frame and never roots
+the graph on the launcher; clock/date/RAM/cache text is masked out of screen
+identity, and recovery is bounded. The serve panel shows live
+node/edge/coverage lines.
 
 ## How it fits into 50 MB
 

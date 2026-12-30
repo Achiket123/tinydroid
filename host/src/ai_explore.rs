@@ -24,6 +24,7 @@ pub struct ExploreSettings {
     pub allow_destructive: bool,
     pub allow_external: bool,
     pub scroll_edges: bool,
+    pub launch_timeout_secs: u64,
 }
 impl Default for ExploreSettings {
     fn default() -> Self {
@@ -37,6 +38,7 @@ impl Default for ExploreSettings {
             allow_destructive: false,
             allow_external: false,
             scroll_edges: true,
+            launch_timeout_secs: 30,
         }
     }
 }
@@ -46,6 +48,7 @@ impl ExploreSettings {
         self.max_nodes = self.max_nodes.clamp(1, 500);
         self.max_actions = self.max_actions.clamp(1, 2000);
         self.timeout_secs = self.timeout_secs.clamp(30, 3600);
+        self.launch_timeout_secs = self.launch_timeout_secs.clamp(5, 180);
         if self.output_dir.trim().is_empty() { self.output_dir = "runs".into(); }
         self
     }
@@ -159,6 +162,9 @@ pub struct NodeRecord {
     pub visit_count: usize,
     pub edges_discovered: bool,
     pub external: bool,
+    /// Normalized candidate edge labels seen on this screen, for
+    /// template/label-similarity matching when volatile pixels/text move.
+    pub labels: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -213,6 +219,8 @@ pub struct Graph {
     pub actions: usize,
     pub current_node: String,
     pub pending_edge: String,
+    pub root_pending: bool,
+    pub recovery_target: String,
     pub started_ms: u128,
     pub finished: bool,
     pub summary: String,
@@ -224,6 +232,15 @@ impl Graph {
     pub fn edge_mut(&mut self, id: &str) -> Option<&mut EdgeRecord> { self.edges.iter_mut().find(|e| e.id == id) }
     pub fn node_by_fingerprint(&self, fingerprint: &str) -> Option<&NodeRecord> {
         self.nodes.iter().find(|n| n.fingerprint == fingerprint)
+    }
+    pub fn matching_node(&self, fingerprint: &str, template_key: &str, labels: &[String]) -> Option<&NodeRecord> {
+        if let Some(n) = self.node_by_fingerprint(fingerprint) { return Some(n); }
+        self.nodes.iter()
+            .filter(|n| n.template_key == template_key)
+            .map(|n| (label_similarity(&n.labels, labels), n))
+            .filter(|(sim, _)| *sim >= 0.5)
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(_, n)| n)
     }
     pub fn next_node_id(&self) -> String { format!("screen_{:04}", self.nodes.len() + 1) }
     pub fn next_edge_id(&self) -> String { format!("edge_{:04}", self.edges.len() + 1) }
@@ -367,6 +384,135 @@ pub fn keyboard_like(ocr_text: &str) -> bool {
     n.contains("q w e r t y") || n.contains("a s d f g h") || n.contains("z x c v b n")
 }
 
+
+// ---------- volatile text / launcher identity ----------
+
+const WEEKDAYS: &[&str] = &["monday","tuesday","wednesday","thursday","friday","saturday","sunday","mon","tue","tues","wed","thu","thur","thurs","fri","sat","sun"];
+const MONTHS: &[&str] = &["january","february","march","april","may","june","july","august","september","october","november","december","jan","feb","mar","apr","jun","jul","aug","sep","sept","oct","nov","dec"];
+const VOLATILE_UNITS: &[&str] = &["mb","gb","kb","tb","cache","ram","battery","percent","fps","ms"];
+
+fn is_number_token(t: &str) -> bool { !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) }
+fn is_year_token(t: &str) -> bool { t.len() == 4 && is_number_token(t) && t.parse::<u32>().is_ok_and(|y| (1990..=2100).contains(&y)) }
+
+/// Mask clock/date/RAM/cache/battery/status values so the same screen does
+/// not mint a new node every minute. Meaningful numbers (prices, counts in
+/// app content) survive unless they sit next to a volatile unit/date word.
+pub fn mask_volatile_text(text: &str) -> String {
+    let n = normalize_text(text);
+    let toks: Vec<&str> = n.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = toks[i];
+        let next = toks.get(i + 1).copied().unwrap_or("");
+        let prev = if i == 0 { "" } else { toks[i - 1] };
+        if WEEKDAYS.contains(&t) || MONTHS.contains(&t) {
+            // Date phrase: weekday/month plus nearby day/year numbers.
+            out.push("#date".into());
+            i += 1;
+            while i < toks.len() && (is_number_token(toks[i]) || MONTHS.contains(&toks[i]) || WEEKDAYS.contains(&toks[i])) { i += 1; }
+            continue;
+        }
+        if is_year_token(t) && (MONTHS.contains(&prev) || WEEKDAYS.contains(&prev) || is_number_token(prev)) {
+            i += 1; continue;
+        }
+        // Clock HH MM (normalize_text split 22:38 into two numbers) at a
+        // plausible hour/minute, only when adjacent numbers look like time
+        // and no app word separates them: mask both.
+        if is_number_token(t) && is_number_token(next)
+            && t.parse::<u32>().is_ok_and(|h| h <= 23)
+            && next.parse::<u32>().is_ok_and(|m| m <= 59)
+            && next.len() == 2
+            && (i == 0 || VOLATILE_UNITS.contains(&prev) || WEEKDAYS.contains(&prev) || MONTHS.contains(&prev))
+        {
+            out.push("#time".into());
+            i += 2;
+            continue;
+        }
+        if is_number_token(t) && VOLATILE_UNITS.contains(&next) {
+            out.push("#volatile".into());
+            out.push(next.to_string());
+            i += 2;
+            continue;
+        }
+        if VOLATILE_UNITS.contains(&t) && is_number_token(prev) {
+            i += 1; continue;
+        }
+        if t == "cache" || t == "ram" {
+            out.push("#volatile".into());
+            i += 1;
+            continue;
+        }
+        out.push(t.to_string());
+        i += 1;
+    }
+    out.join(" ")
+}
+
+/// Template-level masking: every number is volatile there.
+pub fn mask_all_numbers(text: &str) -> String {
+    mask_volatile_text(text).split_whitespace()
+        .map(|t| if is_number_token(t) { "#" } else { t })
+        .collect::<Vec<_>>().join(" ")
+}
+
+pub fn volatile_label(label: &str) -> bool {
+    let n = normalize_text(label);
+    if n.is_empty() { return true; }
+    let toks: Vec<&str> = n.split_whitespace().collect();
+    if toks.iter().any(|t| WEEKDAYS.contains(t) || MONTHS.contains(t)) { return true; }
+    if toks.iter().any(|t| VOLATILE_UNITS.contains(t)) && toks.iter().any(|t| is_number_token(t)) { return true; }
+    if toks.contains(&"cache") || toks.contains(&"ram") { return true; }
+    // Clock / date / pure numbers / status fragments.
+    if toks.iter().all(|t| is_number_token(t) || VOLATILE_UNITS.contains(t)) { return true; }
+    if n.contains("ram of the whole system") || n.contains("limit") && n.contains("mb") { return true; }
+    false
+}
+
+pub fn launcher_like(text: &str, foreground: &str) -> bool {
+    let fg = foreground.to_ascii_lowercase();
+    if fg.contains("id.tinydroid.home") || fg.contains("tinydroid.home") { return true; }
+    let n = normalize_text(text);
+    n.contains("open apk") && (n.contains("files") || n.contains("settings"))
+        || n.contains("ram of the whole system")
+}
+
+pub fn meaningful_text(text: &str) -> String {
+    mask_volatile_text(text).split_whitespace()
+        .filter(|t| t.len() >= 2 && !t.starts_with('#') && !VOLATILE_UNITS.contains(t))
+        .collect::<Vec<_>>().join(" ")
+}
+
+pub fn label_similarity(stored: &str, labels: &[String]) -> f32 {
+    let a: HashSet<String> = stored.split('|').map(|x| mask_all_numbers(x)).filter(|x| !x.is_empty() && !volatile_label(x)).collect();
+    let b: HashSet<String> = labels.iter().map(|x| mask_all_numbers(x)).filter(|x| !x.is_empty() && !volatile_label(x)).collect();
+    if a.is_empty() || b.is_empty() { return 0.0; }
+    let inter = a.intersection(&b).count() as f32;
+    let union = a.union(&b).count() as f32;
+    inter / union.max(1.0)
+}
+
+pub fn package_of(foreground: &str) -> String {
+    let f = foreground.trim();
+    if let Some(rest) = f.split("component=").nth(1) {
+        let comp = rest.split([';', ' ', '}']).next().unwrap_or("");
+        return comp.split('/').next().unwrap_or("").to_string();
+    }
+    if let Some((pkg, _)) = f.split_once('/') {
+        if pkg.contains('.') { return pkg.trim().to_string(); }
+    }
+    if f.contains('.') && !f.contains(' ') { return f.to_string(); }
+    String::new()
+}
+
+pub fn foreground_is_target(foreground: &str, package: &str) -> bool {
+    !package.is_empty() && package_of(foreground) == package
+}
+pub fn foreground_is_other(foreground: &str, package: &str) -> bool {
+    let seen = package_of(foreground);
+    !seen.is_empty() && !package.is_empty() && seen != package
+}
+
 // ---------- screen identity ----------
 
 /// Volatile values (counts, dates, money, names in list rows) should not
@@ -381,13 +527,14 @@ pub fn template_key(title: &str, edge_labels: &[String], tree_empty: bool) -> St
         "details", "list", "contacts", "messages", "notifications", "account",
     ];
     let mut structural: Vec<String> = edge_labels.iter()
-        .map(|l| normalize_text(l))
+        .map(|l| mask_all_numbers(l))
+        .filter(|l| !volatile_label(l))
         .filter(|l| STRUCTURAL.iter().any(|s| l == s || l.starts_with(&format!("{s} "))))
         .collect();
     structural.sort();
     structural.dedup();
-    let title_key: String = normalize_text(title).split_whitespace()
-        .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
+    let title_key: String = mask_all_numbers(title).split_whitespace()
+        .filter(|w| *w != "#" && !w.starts_with('#'))
         .take(4).collect::<Vec<_>>().join(" ");
     hash_text(&format!("template|{title_key}|{}|tree_empty={tree_empty}", structural.join(",")))
 }
@@ -401,6 +548,7 @@ pub fn title_guess(tree_labels: &[String], ocr: Option<&OcrResult>, label: &str)
         let n = normalize_text(t);
         if t.len() < 2 || t.len() > 48 { continue; }
         if n.chars().all(|c| c.is_ascii_digit() || c == ' ') { continue; }
+        if volatile_label(t) || launcher_like(t, "") { continue; }
         if ["search", "new", "add", "cancel", "save", "back"].contains(&n.as_str()) { continue; }
         return t.chars().take(48).collect();
     }
@@ -451,6 +599,8 @@ pub fn tree_candidates(tree: &str, width: usize, height: usize) -> Vec<Candidate
             || role_l.contains("textinput") || role_l.contains("searchview");
         if !enabled || !(clickable || long_clickable || editable) { continue; }
         if label == "[redacted]" { continue; }
+        if bounds.top < height as f32 * 0.035 { continue; }
+        if !label.is_empty() && volatile_label(label) { continue; }
         let display = if label.is_empty() {
             // Unlabelled icon button: name it by role + position so the
             // graph still shows an edge the user can recognise.
@@ -495,7 +645,7 @@ pub fn tree_candidates(tree: &str, width: usize, height: usize) -> Vec<Candidate
 fn ocr_word_ok(w: &OcrWord, width: usize, height: usize) -> bool {
     if w.confidence < 40.0 || w.width < 14 || w.height < 10 { return false; }
     // Status bar / gesture bar noise.
-    if (w.top as f32) < height as f32 * 0.035 { return false; }
+    if (w.top as f32) < height as f32 * 0.045 { return false; }
     if (w.top + w.height) as f32 > height as f32 * 0.985 { return false; }
     if w.left < 0 || w.top < 0 || w.left as usize >= width.max(1) { return false; }
     let n = normalize_text(&w.text);
@@ -515,7 +665,7 @@ pub fn ocr_phrases(ocr: &OcrResult, width: usize, height: usize) -> Vec<(String,
             let last = group.last().unwrap();
             let same_line = (w.top - last.top).abs() <= (w.height.max(last.height) as f32 * 0.6) as i32;
             let gap = w.left - (last.left + last.width);
-            same_line && gap >= -8 && gap <= 90
+            same_line && gap >= -8 && gap <= 36
         });
         match joined {
             Some(group) => group.push(w),
@@ -526,6 +676,7 @@ pub fn ocr_phrases(ocr: &OcrResult, width: usize, height: usize) -> Vec<(String,
         let label = group.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
         let label = label.trim().to_string();
         if label.len() < 2 || label.len() > 64 || label.split_whitespace().count() > 7 { return None; }
+        if volatile_label(&label) { return None; }
         let bounds = Bounds {
             left: group.iter().map(|w| w.left).min().unwrap_or(0) as f32,
             top: group.iter().map(|w| w.top).min().unwrap_or(0) as f32,
@@ -604,6 +755,13 @@ pub fn discover_edges(tree: &str, ocr: Option<&OcrResult>, width: usize, height:
             if !duplicate { out.push(cand); }
         }
     }
+    // Launcher chrome is never an app edge. (Exploring the launcher itself
+    // still gets app-icon labels; date/RAM/Open-APK chrome is filtered.)
+    let launcher = out.iter().any(|c| normalize_text(&c.label) == "open apk");
+    if launcher {
+        out.retain(|c| !matches!(normalize_text(&c.label).as_str(), "open apk" | "files" | "settings"));
+    }
+    out.retain(|c| c.source == "scroll" || !volatile_label(&c.label));
     // Cap repeated rows: same label shape (digits stripped) keeps 3 samples.
     let mut shape_counts: HashMap<String, usize> = HashMap::new();
     out.retain(|c| {
@@ -637,12 +795,12 @@ fn bounds_json(b: &Bounds) -> String {
 pub fn graph_json(graph: &Graph, settings: &ExploreSettings) -> String {
     let cov = graph.coverage();
     let nodes = graph.nodes.iter().map(|n| format!(
-        "{{\"id\":{},\"fingerprint\":{},\"template_key\":{},\"title\":{},\"package\":{},\"activity\":{},\"depth\":{},\"screenshot\":{},\"tree_empty\":{},\"tree_text\":{},\"ocr_text\":{},\"first_seen_step\":{},\"visit_count\":{},\"external\":{}}}",
+        "{{\"id\":{},\"fingerprint\":{},\"template_key\":{},\"title\":{},\"package\":{},\"activity\":{},\"depth\":{},\"screenshot\":{},\"tree_empty\":{},\"tree_text\":{},\"ocr_text\":{},\"first_seen_step\":{},\"visit_count\":{},\"external\":{},\"labels\":{}}}",
         json_string(&n.id), json_string(&n.fingerprint), json_string(&n.template_key),
         json_string(&n.title), json_string(&n.package), json_string(&n.activity),
         n.depth, json_string(&n.screenshot), n.tree_empty,
         json_string(&n.tree_text), json_string(&n.ocr_text),
-        n.first_seen_step, n.visit_count, n.external,
+        n.first_seen_step, n.visit_count, n.external, json_string(&n.labels),
     )).collect::<Vec<_>>().join(",");
     let edges = graph.edges.iter().map(|e| format!(
         "{{\"id\":{},\"from\":{},\"to\":{},\"label\":{},\"source\":{},\"action\":{},\"selector\":{{\"element_id\":{},\"tree_text\":{},\"ocr_text\":{},\"bounds\":{},\"relative\":[{:.4},{:.4}]}},\"safety\":{},\"status\":{},\"result\":{},\"before_frame\":{},\"after_frame\":{},\"attempts\":{}}}",
@@ -657,11 +815,11 @@ pub fn graph_json(graph: &Graph, settings: &ExploreSettings) -> String {
         e.attempts,
     )).collect::<Vec<_>>().join(",");
     format!(
-        "{{\"label\":{},\"package\":{},\"finished\":{},\"summary\":{},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{}}},\"coverage\":{{\"nodes\":{},\"edges\":{},\"explored\":{},\"blocked\":{},\"needs_input\":{},\"no_op\":{},\"crash\":{},\"external\":{},\"unexplored\":{},\"max_depth\":{},\"actions\":{}}},\"nodes\":[{}],\"edges\":[{}]}}",
+        "{{\"label\":{},\"package\":{},\"finished\":{},\"summary\":{},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{}}},\"coverage\":{{\"nodes\":{},\"edges\":{},\"explored\":{},\"blocked\":{},\"needs_input\":{},\"no_op\":{},\"crash\":{},\"external\":{},\"unexplored\":{},\"max_depth\":{},\"actions\":{}}},\"nodes\":[{}],\"edges\":[{}]}}",
         json_string(&graph.label), json_string(&graph.package), graph.finished,
         json_string(&graph.summary),
         settings.max_depth, settings.max_nodes, settings.max_actions, settings.timeout_secs,
-        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges,
+        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs,
         cov.nodes, cov.edges, cov.explored, cov.blocked, cov.needs_input, cov.no_op,
         cov.crash, cov.external, cov.unexplored, cov.max_depth, cov.actions,
         nodes, edges,
@@ -671,12 +829,12 @@ pub fn graph_json(graph: &Graph, settings: &ExploreSettings) -> String {
 pub fn manifest_json(graph: &Graph, settings: &ExploreSettings, output_dir: &str) -> String {
     let cov = graph.coverage();
     format!(
-        "{{\"kind\":\"tinydroid-explore\",\"label\":{},\"package\":{},\"output_dir\":{},\"started_ms\":{},\"finished\":{},\"summary\":{},\"coverage\":{},\"files\":{{\"graph\":\"graph.json\",\"events\":\"events.jsonl\",\"report\":\"report.html\",\"replay\":\"replay.jsonl\",\"nodes\":\"nodes/\",\"edges\":\"edges/\"}},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{}}}}}",
+        "{{\"kind\":\"tinydroid-explore\",\"label\":{},\"package\":{},\"output_dir\":{},\"started_ms\":{},\"finished\":{},\"summary\":{},\"coverage\":{},\"files\":{{\"graph\":\"graph.json\",\"events\":\"events.jsonl\",\"report\":\"report.html\",\"replay\":\"replay.jsonl\",\"nodes\":\"nodes/\",\"edges\":\"edges/\"}},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{}}}}}",
         json_string(&graph.label), json_string(&graph.package), json_string(output_dir),
         graph.started_ms, graph.finished, json_string(&graph.summary),
         json_string(&cov.summary()),
         settings.max_depth, settings.max_nodes, settings.max_actions, settings.timeout_secs,
-        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges,
+        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs,
     )
 }
 
@@ -767,7 +925,7 @@ pub fn encode_state(graph: &Graph, output_dir: &str) -> String {
             n.tree_empty as u8, esc(&n.tree_text), esc(&n.ocr_text),
             n.first_seen_step, n.visit_count, n.edges_discovered as u8));
         // external flag rides in a second line to keep old readers simple
-        out.push_str(&format!("nodex\t{}\t{}\n", esc(&n.id), n.external as u8));
+        out.push_str(&format!("nodex\t{}\t{}\t{}\n", esc(&n.id), n.external as u8, esc(&n.labels)));
     }
     for e in &graph.edges {
         out.push_str(&format!("edge\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -779,6 +937,7 @@ pub fn encode_state(graph: &Graph, output_dir: &str) -> String {
             e.safety.as_str(), e.status.as_str(), esc(&e.result),
             esc(&e.before_frame), esc(&e.after_frame), e.attempts));
     }
+    out.push_str(&format!("meta2\t{}\t{}\n", graph.root_pending as u8, esc(&graph.recovery_target)));
     for event in &graph.events { out.push_str(&format!("event\t{}\n", esc(event))); }
     for line in &graph.replay { out.push_str(&format!("replay\t{}\n", esc(line))); }
     out
@@ -788,6 +947,7 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
     let mut graph = Graph::default();
     let mut output_dir = String::new();
     let mut external: HashMap<String, bool> = HashMap::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         match f.first().copied() {
@@ -808,10 +968,11 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
                     tree_empty: f[9] == "1", tree_text: unesc(f[10]), ocr_text: unesc(f[11]),
                     first_seen_step: f[12].parse().unwrap_or(0),
                     visit_count: f[13].parse().unwrap_or(0),
-                    edges_discovered: f[14] == "1", external: false,
+                    edges_discovered: f[14] == "1", external: false, labels: String::new(),
                 });
             }
-            Some("nodex") if f.len() >= 3 => { external.insert(unesc(f[1]), f[2] == "1"); }
+            Some("nodex") if f.len() >= 3 => { external.insert(unesc(f[1]), f[2] == "1"); if f.len() >= 4 { labels.insert(unesc(f[1]), unesc(f[3])); } }
+            Some("meta2") if f.len() >= 3 => { graph.root_pending = f[1] == "1"; graph.recovery_target = unesc(f[2]); }
             Some("edge") if f.len() >= 18 => {
                 let b: Vec<f32> = f[10].split(',').map(|v| v.parse().unwrap_or(0.)).collect();
                 let r: Vec<f32> = f[11].split(',').map(|v| v.parse().unwrap_or(0.)).collect();
@@ -839,6 +1000,7 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
     }
     for node in graph.nodes.iter_mut() {
         if let Some(v) = external.get(&node.id) { node.external = *v; }
+        if let Some(v) = labels.get(&node.id) { node.labels = v.clone(); }
     }
     if graph.label.is_empty() && graph.nodes.is_empty() { return None; }
     Some((graph, output_dir))
@@ -876,7 +1038,7 @@ mod tests {
 2\t40\t200\t680\t280\tec-f\tandroid.widget.EditText\tSearch contacts\n\
 3\t40\t320\t680\t400\te-l-\tandroid.view.View\tAlexander Jones\n\
 4\t40\t440\t680\t520\t----\tandroid.widget.Button\tDisabled\n\
-5\t600\t20\t700\t90\tec--\tandroid.widget.ImageButton\t";
+5\t600\t70\t700\t150\tec--\tandroid.widget.ImageButton\t";
         let edges = tree_candidates(tree, 720, 1280);
         assert_eq!(edges.len(), 4, "{edges:?}");
         assert_eq!(edges[0].label, "NEW");
@@ -933,7 +1095,7 @@ mod tests {
             title: id.into(), package: String::new(), activity: String::new(), depth,
             screenshot: format!("nodes/{id}.jpg"), tree_empty: true,
             tree_text: String::new(), ocr_text: String::new(),
-            first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false,
+            first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false, labels: String::new(),
         }
     }
     fn edge(id: &str, from: &str, to: Option<&str>, status: EdgeStatus) -> EdgeRecord {
@@ -1000,11 +1162,78 @@ mod tests {
         let html = report_html(&g, &s);
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>"));
+        g.root_pending = true;
+        g.recovery_target = "screen_0001".into();
+        g.nodes[0].labels = "new|search contacts".into();
         let (back, dir) = decode_state(&encode_state(&g, "runs/explore-x")).unwrap();
+        assert!(back.root_pending);
+        assert_eq!(back.recovery_target, "screen_0001");
+        assert_eq!(back.nodes[0].labels, "new|search contacts");
         assert_eq!(dir, "runs/explore-x");
         assert_eq!(back.nodes.len(), 1);
         assert_eq!(back.edges[0].label, "Delete <now>");
         assert_eq!(back.edges[0].status, EdgeStatus::Blocked);
         assert_eq!(back.replay.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod volatile_tests {
+    use super::*;
+    use crate::ai_ocr::parse_ocr_output;
+
+    #[test]
+    fn volatile_masking_keeps_same_launcher_identity() {
+        let a = mask_volatile_text("22:38 Wednesday, 30 December, 2026 11 MB + cache 17 MB Files Settings Open APK");
+        let b = mask_volatile_text("22:41 Wednesday, 30 December, 2026 8 MB + cache 20 MB Files Settings Open APK");
+        assert_eq!(a, b, "{a} vs {b}");
+        assert!(volatile_label("Wednesday, December,"));
+        assert!(volatile_label("8 MB RAM of the whole system, limit 50 MB"));
+        assert!(!volatile_label("Search contacts"));
+        assert!(launcher_like("Files Settings Open APK", ""));
+        assert!(launcher_like("", "id.tinydroid.home/id.tinydroid.home.Home"));
+        assert_eq!(package_of("com.example.contacts_manager/com.example.contacts_manager.MainActivity"), "com.example.contacts_manager");
+        assert!(foreground_is_target("com.example.contacts_manager/.MainActivity", "com.example.contacts_manager"));
+        assert!(foreground_is_other("id.tinydroid.home/.Home", "com.example.contacts_manager"));
+    }
+
+    #[test]
+    fn template_and_matching_ignore_volatile_changes() {
+        let labels_a = vec!["NEW".into(), "Search contacts".into(), "Alexander Jones".into()];
+        let labels_b = vec!["Search contacts".into(), "NEW".into(), "Alexander Jones".into()];
+        let tpl_a = template_key("Wednesday, 30 December, 2026", &labels_a, true);
+        let tpl_b = template_key("Wednesday, 31 December, 2026", &labels_b, true);
+        assert_eq!(tpl_a, tpl_b);
+        let mut g = Graph::default();
+        let mut n = NodeRecord {
+            id: "screen_0001".into(), fingerprint: "fp-a".into(), template_key: tpl_a.clone(),
+            title: "Contacts".into(), package: String::new(), activity: String::new(), depth: 0,
+            screenshot: String::new(), tree_empty: true, tree_text: String::new(), ocr_text: String::new(),
+            first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false,
+            labels: "new|search contacts|alexander jones".into(),
+        };
+        g.nodes.push(n.clone());
+        n.id = "screen_0002".into();
+        assert_eq!(g.matching_node("fp-b", &tpl_b, &labels_b).map(|x| x.id.as_str()), Some("screen_0001"));
+    }
+
+    #[test]
+    fn ocr_edges_exclude_date_status_and_launcher_chrome() {
+        let ocr = parse_ocr_output("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t40\t20\t60\t20\t96\t22:38\n\
+5\t1\t1\t2\t1\t1\t40\t300\t150\t30\t96\tWednesday,\n\
+5\t1\t1\t2\t1\t2\t200\t300\t120\t30\t96\tDecember,\n\
+5\t1\t1\t3\t1\t1\t40\t430\t30\t30\t96\t8\n\
+5\t1\t1\t3\t1\t2\t80\t430\t50\t30\t96\tMB\n\
+5\t1\t1\t3\t1\t3\t140\t430\t80\t30\t96\tcache\n\
+5\t1\t1\t4\t1\t1\t40\t560\t80\t26\t96\tFiles\n\
+5\t1\t1\t5\t1\t1\t200\t560\t100\t26\t96\tSettings\n\
+5\t1\t1\t6\t1\t1\t360\t560\t60\t26\t96\tOpen\n\
+5\t1\t1\t6\t1\t2\t430\t560\t50\t26\t96\tAPK\n\
+5\t1\t1\t7\t1\t1\t40\t700\t140\t26\t96\tcontacts_m");
+        let edges = discover_edges("", Some(&ocr), 720, 1280, &ExploreSettings::default());
+        let labels: Vec<&str> = edges.iter().map(|e| e.label.as_str()).collect();
+        assert!(!labels.iter().any(|l| l.contains("Wednesday") || l.contains("MB") || *l == "Files" || *l == "Settings" || l.contains("Open")), "{labels:?}");
+        assert!(labels.contains(&"contacts_m"), "{labels:?}");
     }
 }

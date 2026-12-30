@@ -474,6 +474,9 @@ impl Machine {
     pub fn expose(&mut self, r: IRect) { let s = &mut self.vm.ext.fw.screen; s.damage = s.damage.union(&r.sect(&IRect::new(0, 0, s.w, s.h))); crate::fw::view::rt_schedule(&mut self.vm); }
     /// All pixels of the screen as 0xAABBGGRR. Asks for them the first time; they come with the next picture.
     pub fn grab(&mut self) -> Option<Vec<u32>> { crate::fw::view::grab(&mut self.vm) }
+    /// Compositor frame sequence: diagnostics for "UI is not changing".
+    pub fn screen_seq(&self) -> u32 { self.vm.ext.fw.screen.seq }
+    pub fn screen_held(&self) -> bool { self.vm.ext.fw.screen.held }
     pub fn events(&mut self) -> Vec<Event> {
         if self.vm.ext.fw.cmds.iter().any(|c| c.starts_with("crash")) { for l in self.vm.ext.files.trail.take() { self.vm.log(6, "before", &l); } }
         std::mem::take(&mut self.vm.ext.fw.cmds).into_iter().map(|c| {
