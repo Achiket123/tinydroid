@@ -18,19 +18,23 @@ impl Assertion {
 pub struct Task { pub title: String, pub precondition: String, pub assertion: Assertion, pub max_retries: usize }
 impl Task {
     pub fn from_goal(goal: &str) -> Vec<Task> {
-        vec![Task { title: goal.to_string(), precondition: "app open".into(), assertion: Assertion::Done, max_retries: 1 }]
+        // Planner MVP: split goal on 'then' / ';' into sequential tasks.
+        let parts: Vec<&str> = goal.split(|c| c == ';').flat_map(|p| p.split(" then ")).map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+        if parts.len() <= 1 { return vec![Task { title: goal.to_string(), precondition: "app open".into(), assertion: Assertion::Done, max_retries: 1 }]; }
+        parts.into_iter().enumerate().map(|(i, p)| Task { title: p.to_string(), precondition: if i == 0 { "app open".into() } else { "previous task passed".into() }, assertion: Assertion::Done, max_retries: 1 }).collect()
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct StepRecord { pub step: usize, pub screen_hash: String, pub tree_empty: bool, pub action: String }
 #[derive(Clone, Debug)]
-pub struct Report { pub goal: String, pub passed: bool, pub summary: String, pub steps: Vec<StepRecord>, pub assertions: Vec<(String, bool)> }
+pub struct Report { pub goal: String, pub tasks: Vec<String>, pub passed: bool, pub summary: String, pub steps: Vec<StepRecord>, pub assertions: Vec<(String, bool)> }
 impl Report {
     pub fn to_json(&self) -> String {
         let steps = self.steps.iter().map(|s| format!("{{\"step\":{},\"screen\":{},\"tree_empty\":{},\"action\":{}}}", s.step, crate::ai_http::json_string(&s.screen_hash), s.tree_empty, crate::ai_http::json_string(&s.action))).collect::<Vec<_>>().join(",");
         let asserts = self.assertions.iter().map(|(a, ok)| format!("{{\"assertion\":{},\"passed\":{}}}", crate::ai_http::json_string(a), ok)).collect::<Vec<_>>().join(",");
-        format!("{{\"goal\":{},\"passed\":{},\"summary\":{},\"steps\":[{}],\"assertions\":[{}]}}", crate::ai_http::json_string(&self.goal), self.passed, crate::ai_http::json_string(&self.summary), steps, asserts)
+        let tasks = self.tasks.iter().map(|t| crate::ai_http::json_string(t)).collect::<Vec<_>>().join(",");
+        format!("{{\"goal\":{},\"tasks\":[{}],\"passed\":{},\"summary\":{},\"steps\":[{}],\"assertions\":[{}]}}", crate::ai_http::json_string(&self.goal), tasks, self.passed, crate::ai_http::json_string(&self.summary), steps, asserts)
     }
     pub fn write(&self, path: &str) -> Result<(), String> { std::fs::write(path, self.to_json()).map_err(|e| format!("cannot write report {path}: {e}")) }
 }
@@ -102,8 +106,8 @@ mod tests {
     use super::*;
     #[test] fn assertion_and_report() {
         assert!(Assertion::ScreenContains("Contacts".into()).check("Contacts list", false));
-        let r = Report { goal: "open".into(), passed: true, summary: "ok".into(), steps: vec![], assertions: vec![("done".into(), true)] };
-        assert!(r.to_json().contains("\"passed\":true"));
+        let r = Report { goal: "open".into(), tasks: vec!["open".into()], passed: true, summary: "ok".into(), steps: vec![], assertions: vec![("done".into(), true)] };
+        assert!(r.to_json().contains("\"passed\":true")); assert!(r.to_json().contains("\"tasks\":[\"open\"]"));
     }
     #[test] fn vector_similarity_finds_related() {
         let mut m = Memory::load(None);
@@ -113,5 +117,5 @@ mod tests {
         assert_eq!(hits[0].1.text, "open contacts manager app");
         assert!(m.planner_context("contacts").contains("Memory"));
     }
-    #[test] fn task_from_goal() { assert_eq!(Task::from_goal("x")[0].max_retries, 1); }
+    #[test] fn task_from_goal() { assert_eq!(Task::from_goal("x")[0].max_retries, 1); let t = Task::from_goal("open app then tap add; save"); assert_eq!(t.len(), 3); assert_eq!(t[1].title, "tap add"); }
 }

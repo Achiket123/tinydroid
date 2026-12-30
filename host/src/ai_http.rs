@@ -221,11 +221,11 @@ pub fn validate_endpoint(
 }
 
 fn retry_delay(status: u16, attempt: usize) -> Option<Duration> {
-    if attempt >= 7 {
+    if attempt >= 2 {
         return None;
     }
     if status == 429 {
-        Some(Duration::from_secs(10 * (attempt as u64 + 1)))
+        Some(Duration::from_secs(5 * (attempt as u64 + 1)))
     } else if status >= 500 {
         Some(Duration::from_secs(1 << attempt))
     } else {
@@ -234,7 +234,7 @@ fn retry_delay(status: u16, attempt: usize) -> Option<Duration> {
 }
 
 fn transport_retry_delay(attempt: usize) -> Option<Duration> {
-    if attempt >= 7 {
+    if attempt >= 2 {
         None
     } else {
         Some(Duration::from_secs(1 << attempt))
@@ -276,6 +276,11 @@ pub fn build_request_body(model: &str, messages: &[Message]) -> String {
     )
 }
 
+fn error_snippet(body: &str) -> String {
+    let msg = json_field(body, "message").unwrap_or_else(|| body.chars().take(300).collect());
+    msg.chars().take(300).collect::<String>().replace(['\n', '\r'], " ")
+}
+
 pub fn chat(
     endpoint: &str,
     model: &str,
@@ -292,10 +297,12 @@ pub fn chat(
         consent_remote_screenshots,
     )?;
     let body = build_request_body(model, messages);
+    eprintln!("AI LLM request: model={model} endpoint={endpoint} vision={sends_image} body_bytes={} key={}", body.len(), if api_key.is_some() { "present" } else { "missing" });
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(120))
+        .timeout_read(Duration::from_secs(45))
         .timeout_write(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
         .build();
     let mut request = agent
         .post(endpoint)
@@ -304,43 +311,42 @@ pub fn chat(
     if let Some(key) = api_key {
         request = request.set("Authorization", &format!("Bearer {key}"));
     }
-    let mut response = None;
-    let mut last_status = None;
-    for attempt in 0..8 {
+    let started = std::time::Instant::now();
+    for attempt in 0..3 {
+        eprintln!("AI LLM attempt {}/3 elapsed={}s", attempt + 1, started.elapsed().as_secs());
         match request.clone().send_string(&body) {
-            Ok(r) => {
-                response = Some(r);
-                break;
+            Ok(response) => {
+                let status = response.status();
+                let mut text = String::new();
+                response.into_reader().take(4 * 1024 * 1024).read_to_string(&mut text)
+                    .map_err(|e| format!("LLM response read failed after {}s: {e}", started.elapsed().as_secs()))?;
+                eprintln!("AI LLM response: status={status} elapsed={}s bytes={}", started.elapsed().as_secs(), text.len());
+                return extract_content(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet(&text)));
             }
-            Err(ureq::Error::Status(status, _)) => {
+            Err(ureq::Error::Status(status, response)) => {
+                let mut text = String::new();
+                let _ = response.into_reader().take(8192).read_to_string(&mut text);
+                let snippet = error_snippet(&text);
+                eprintln!("AI LLM HTTP error: status={status} attempt={} elapsed={}s detail={snippet}", attempt + 1, started.elapsed().as_secs());
                 if let Some(delay) = retry_delay(status, attempt) {
-                    last_status = Some(status);
+                    eprintln!("AI LLM retrying in {}s", delay.as_secs());
                     std::thread::sleep(delay);
                     continue;
                 }
-                return Err(format!("LLM HTTP error: {status}"));
+                return Err(format!("LLM HTTP error {status}: {snippet}"));
             }
             Err(ureq::Error::Transport(error)) => {
-                // Never include request body, images, or credentials in error strings.
+                eprintln!("AI LLM transport error: kind={} attempt={} elapsed={}s", error.kind(), attempt + 1, started.elapsed().as_secs());
                 if let Some(delay) = transport_retry_delay(attempt) {
+                    eprintln!("AI LLM retrying in {}s", delay.as_secs());
                     std::thread::sleep(delay);
                     continue;
                 }
-                return Err(format!("LLM request failed: {}", error.kind()));
+                return Err(format!("LLM request failed after {}s: {} (check endpoint, model, key, network)", started.elapsed().as_secs(), error.kind()));
             }
         }
     }
-    let response = match response {
-        Some(r) => r,
-        None => return Err(format!("LLM HTTP error: {}", last_status.unwrap_or(429))),
-    };
-    let mut text = String::new();
-    response
-        .into_reader()
-        .take(4 * 1024 * 1024)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("LLM response read failed: {e}"))?;
-    extract_content(&text).ok_or_else(|| "LLM response did not contain message.content".into())
+    Err("LLM request failed: retries exhausted".into())
 }
 
 #[cfg(test)]
@@ -410,13 +416,13 @@ mod tests {
 
     #[test]
     fn retries_rate_limits_with_backoff() {
-        assert_eq!(retry_delay(429, 0), Some(Duration::from_secs(10)));
-        assert_eq!(retry_delay(429, 1), Some(Duration::from_secs(20)));
-        assert_eq!(retry_delay(429, 7), None);
-        assert_eq!(retry_delay(503, 2), Some(Duration::from_secs(4)));
+        assert_eq!(retry_delay(429, 0), Some(Duration::from_secs(5)));
+        assert_eq!(retry_delay(429, 1), Some(Duration::from_secs(10)));
+        assert_eq!(retry_delay(429, 2), None);
+        assert_eq!(retry_delay(503, 1), Some(Duration::from_secs(2))); assert_eq!(retry_delay(503, 2), None);
         assert_eq!(retry_delay(400, 0), None);
         assert_eq!(transport_retry_delay(0), Some(Duration::from_secs(1)));
-        assert_eq!(transport_retry_delay(3), Some(Duration::from_secs(8)));
-        assert_eq!(transport_retry_delay(7), None);
+        assert_eq!(transport_retry_delay(1), Some(Duration::from_secs(2)));
+        assert_eq!(transport_retry_delay(2), None);
     }
 }
