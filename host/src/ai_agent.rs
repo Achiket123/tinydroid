@@ -113,7 +113,7 @@ impl ScreenKind {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct TapEvidence { pub x: f32, pub y: f32, pub label: String }
+pub struct TapEvidence { pub x: f32, pub y: f32, pub label: String, pub after_typing: bool }
 #[derive(Clone, Debug, Default)]
 pub struct ActionEvidence {
     pub signature: String,
@@ -222,6 +222,10 @@ pub struct TaskVerifier {
     pub record_tapped: bool,
     pub edited_value: Option<String>,
     pub blocked_repeats: usize,
+    pub assertion_passes: usize,
+    pub assertion_failures: usize,
+    pub asserted_record_visible: bool,
+    pub asserted_record_gone: bool,
     /// Back pressed after typing, before save; destination screen decides
     /// whether the form closed unsaved or only the keyboard closed.
     pub pending_back_after_typing: bool,
@@ -241,6 +245,8 @@ impl TaskVerifier {
             typed_all: vec![], typed_task: vec![], save_tapped: false, save_label: String::new(),
             entry_taps: 0, delete_tapped: false, confirm_tapped: false, search_typed: false,
             record_tapped: false, edited_value: None, blocked_repeats: 0,
+            assertion_passes: 0, assertion_failures: 0,
+            asserted_record_visible: false, asserted_record_gone: false,
             pending_back_after_typing: false, unsaved_back_reset: false,
             last_screen: ScreenKind::Unknown, screen_history: vec![], action_history: vec![],
             last_fingerprint: String::new(),
@@ -259,6 +265,10 @@ impl TaskVerifier {
         self.search_typed = false;
         self.record_tapped = false;
         self.blocked_repeats = 0;
+        self.assertion_passes = 0;
+        self.assertion_failures = 0;
+        self.asserted_record_visible = false;
+        self.asserted_record_gone = false;
         self.pending_back_after_typing = false;
         self.unsaved_back_reset = false;
         self.action_history.clear();
@@ -335,8 +345,8 @@ impl TaskVerifier {
                 TapRole::Other => {
                     // Bottom primary button on a filled form is the save /
                     // create button even when OCR missed its label.
-                    if screen == ScreenKind::Form && screen_height > 0. && tap.y >= screen_height * 0.86
-                        && (!self.typed_task.is_empty() || self.typed_unique().is_some()) {
+                    if screen == ScreenKind::Form && screen_height > 0. && tap.y >= screen_height * 0.82
+                        && (tap.after_typing || !self.typed_task.is_empty() || self.typed_unique().is_some()) {
                         self.save_tapped = true;
                         self.save_label = format!("bottom primary button at {},{}", tap.x as i32, tap.y as i32);
                         notes.push(format!("save_tapped=true inferred {}", self.save_label));
@@ -362,6 +372,26 @@ impl TaskVerifier {
         }
         self.action_history.push(format!("{}|{}", fingerprint, action.signature));
         notes
+    }
+    /// Record a model assertion checked by the host against the current
+    /// capture. Passing assertions are task evidence; failures are feedback
+    /// for the model, not a fatal run error.
+    pub fn record_assertion(&mut self, kind: &str, text: &str, passed: bool, screen_text: &str) -> String {
+        let screen = classify_screen(screen_text);
+        if passed {
+            self.assertion_passes += 1;
+            let n = normalize_words(text);
+            if kind != "assert_gone" && (n.contains(&self.record_norm()) || n.contains("tinytest")) {
+                self.asserted_record_visible = true;
+            }
+            if kind == "assert_gone" && (n.contains(&self.record_norm()) || n.contains("tinytest") || n.contains("edited")) {
+                self.asserted_record_gone = true;
+            }
+            format!("{kind} passed: {text:?} screen={} evidence=tree/ocr assertion_passes={}", screen.as_str(), self.assertion_passes)
+        } else {
+            self.assertion_failures += 1;
+            format!("{kind} failed: {text:?} screen={} evidence=tree/ocr assertion_failures={}/3; continue with a different action", screen.as_str(), self.assertion_failures)
+        }
     }
     fn cycle_list_form_list(&self) -> bool {
         let h = &self.screen_history;
@@ -456,12 +486,22 @@ impl TaskVerifier {
         match self.kind {
             CrudKind::Create => {
                 let typed = self.typed_unique()?;
-                if !self.save_tapped { return None; }
                 let success = has_any(&t, &["created", "saved successfully", "added successfully", "contact created", "record created"]);
+                // Typed unique record now visible on list/detail (or a
+                // success message) proves the form was saved, even when
+                // the save tap label was missed by tree/OCR inference.
+                let inferred_save = !self.save_tapped
+                    && (success || record_visible && matches!(screen, ScreenKind::List | ScreenKind::Detail)
+                        || self.asserted_record_visible && screen != ScreenKind::Form);
+                if inferred_save {
+                    self.save_tapped = true;
+                    self.save_label = format!("inferred form->{} transition with record visible", screen.as_str());
+                }
+                if !self.save_tapped { return None; }
                 if success || screen == ScreenKind::List || screen == ScreenKind::Detail
                     || record_visible && screen != ScreenKind::Form {
                     return Some(format!(
-                        "create evidence typed={typed:?} save_tapped=true save_label={:?} screen={} record_visible={record_visible} success_text={success}",
+                        "create evidence typed={typed:?} save_tapped=true save_label={:?} inferred_save={inferred_save} screen={} record_visible={record_visible} success_text={success}",
                         self.save_label, screen.as_str()));
                 }
                 None
@@ -481,26 +521,33 @@ impl TaskVerifier {
             CrudKind::Update => {
                 let edited = self.edited_value.clone()
                     .or_else(|| self.typed_task.iter().find(|v| normalize_words(v).contains("edited")).cloned())?;
-                if !self.save_tapped { return None; }
                 let success = has_any(&t, &["updated", "saved successfully", "edited successfully", "changes saved"]);
                 let edited_visible = self.edited_visible(&t);
+                let inferred_save = !self.save_tapped
+                    && (success || edited_visible && matches!(screen, ScreenKind::List | ScreenKind::Detail));
+                if inferred_save {
+                    self.save_tapped = true;
+                    self.save_label = format!("inferred form->{} transition with edited record visible", screen.as_str());
+                }
+                if !self.save_tapped { return None; }
                 if success || edited_visible && matches!(screen, ScreenKind::List | ScreenKind::Detail)
                     || screen == ScreenKind::Detail && record_visible {
                     return Some(format!(
-                        "update evidence edited={edited:?} save_tapped=true save_label={:?} screen={} edited_visible={edited_visible} success_text={success}",
+                        "update evidence edited={edited:?} save_tapped=true save_label={:?} inferred_save={inferred_save} screen={} edited_visible={edited_visible} success_text={success}",
                         self.save_label, screen.as_str()));
                 }
                 None
             }
             CrudKind::Delete => {
-                if !self.delete_tapped { return None; }
+                if !self.delete_tapped && !self.confirm_tapped && !self.asserted_record_gone { return None; }
                 let success = has_any(&t, &["deleted", "removed successfully", "contact deleted", "record deleted"]);
                 let absent = !record_visible;
                 if success || screen == ScreenKind::SearchEmpty && absent
-                    || screen == ScreenKind::List && absent {
+                    || screen == ScreenKind::List && absent
+                    || self.asserted_record_gone && matches!(screen, ScreenKind::SearchEmpty | ScreenKind::List) {
                     return Some(format!(
-                        "delete evidence record={:?} delete_tapped=true confirm_tapped={} screen={} record_visible={record_visible} success_text={success}",
-                        self.record_name, self.confirm_tapped, screen.as_str()));
+                        "delete evidence record={:?} delete_tapped=true confirm_tapped={} asserted_gone={} screen={} record_visible={record_visible} success_text={success}",
+                        self.record_name, self.confirm_tapped, self.asserted_record_gone, screen.as_str()));
                 }
                 None
             }
@@ -511,12 +558,14 @@ impl TaskVerifier {
     pub fn encode_state(&self) -> String {
         let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
         let list = |items: &[String]| hex(&items.join("\n"));
-        format!("kind={}\ntyped_all={}\ntyped_task={}\nsave_tapped={}\nsave_label={}\nentry_taps={}\ndelete_tapped={}\nconfirm_tapped={}\nsearch_typed={}\nrecord_tapped={}\nedited_value={}\nblocked_repeats={}\npending_back={}\nunsaved_back={}\nscreen_history={}\naction_history={}\nlast_fingerprint={}\n",
+        format!("kind={}\ntyped_all={}\ntyped_task={}\nsave_tapped={}\nsave_label={}\nentry_taps={}\ndelete_tapped={}\nconfirm_tapped={}\nsearch_typed={}\nrecord_tapped={}\nedited_value={}\nblocked_repeats={}\nassertion_passes={}\nassertion_failures={}\nasserted_visible={}\nasserted_gone={}\npending_back={}\nunsaved_back={}\nscreen_history={}\naction_history={}\nlast_fingerprint={}\n",
             self.kind.as_str(), list(&self.typed_all), list(&self.typed_task),
             self.save_tapped as u8, hex(&self.save_label), self.entry_taps,
             self.delete_tapped as u8, self.confirm_tapped as u8, self.search_typed as u8,
             self.record_tapped as u8, hex(self.edited_value.as_deref().unwrap_or("")),
-            self.blocked_repeats, self.pending_back_after_typing as u8, self.unsaved_back_reset as u8,
+            self.blocked_repeats, self.assertion_passes, self.assertion_failures,
+            self.asserted_record_visible as u8, self.asserted_record_gone as u8,
+            self.pending_back_after_typing as u8, self.unsaved_back_reset as u8,
             self.screen_history.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","),
             list(&self.action_history), self.last_fingerprint)
     }
@@ -550,6 +599,10 @@ impl TaskVerifier {
         let edited = get("edited_value").map(|s| unhex(&s)).unwrap_or_default();
         v.edited_value = (!edited.is_empty()).then_some(edited);
         v.blocked_repeats = get("blocked_repeats").and_then(|x| x.parse().ok()).unwrap_or(0);
+        v.assertion_passes = get("assertion_passes").and_then(|x| x.parse().ok()).unwrap_or(0);
+        v.assertion_failures = get("assertion_failures").and_then(|x| x.parse().ok()).unwrap_or(0);
+        v.asserted_record_visible = flag("asserted_visible");
+        v.asserted_record_gone = flag("asserted_gone");
         v.pending_back_after_typing = flag("pending_back");
         v.unsaved_back_reset = flag("unsaved_back");
         v.screen_history = get("screen_history").unwrap_or_default().split(',')
@@ -577,14 +630,19 @@ impl TaskVerifier {
         if self.record_tapped { done.push("already tapped the record".into()); }
         if self.delete_tapped { done.push("already tapped delete".into()); }
         if self.confirm_tapped { done.push("already confirmed delete".into()); }
+        if self.assertion_passes > 0 { done.push(format!("{} assertion(s) passed on current screen evidence", self.assertion_passes)); }
+        if self.asserted_record_visible { done.push("record visibility asserted".into()); }
+        if self.asserted_record_gone { done.push("record absence asserted".into()); }
         let next = match self.kind {
             CrudKind::Create if self.unsaved_back_reset => "next expected: the form closed without saving, so tap NEW/add once and refill the exact unique record name, then tap save/create; do not press Back before saving",
             CrudKind::Create if self.save_tapped => "next expected: verify created record on list/detail or done with evidence; do NOT tap NEW/add/create entry again",
+            CrudKind::Create if self.typed_unique().is_some() && self.record_visible(&t) && matches!(screen, ScreenKind::List | ScreenKind::Detail) => "next expected: created record is already visible on list/detail, so Create is complete and the verifier will advance; do not tap save or NEW again",
             CrudKind::Create if self.typed_unique().is_some() => "next expected: tap save/create once, then verify; do not retype the record or tap NEW again",
             CrudKind::Create => "next expected: tap NEW/add once, fill the form with the exact unique record name, tap save/create",
             CrudKind::Read => "next expected: search/open the exact record and verify its details; do not create a new record",
             CrudKind::Update if self.unsaved_back_reset => "next expected: the edit form closed without saving, so reopen the record, re-apply the Edited value, then tap save; do not press Back before saving",
             CrudKind::Update if self.save_tapped => "next expected: verify the edited value on list/detail or done with evidence; do not edit or save again",
+            CrudKind::Update if self.edited_visible(&t) && matches!(screen, ScreenKind::List | ScreenKind::Detail) => "next expected: edited record is already visible on list/detail, so Update is complete and the verifier will advance; do not save again",
             CrudKind::Update => "next expected: open the record, edit the name to the Edited value, tap save once",
             CrudKind::Delete if self.confirm_tapped => "next expected: verify the record is gone (search/list/no matching) or done with evidence; do not delete another record",
             CrudKind::Delete if self.delete_tapped => "next expected: confirm the delete dialog if shown, then verify the record is gone",
@@ -1208,7 +1266,7 @@ mod tests {
         assert!(t[4].validate_done("Deleted TinyTest; it is gone from the list", 2, false).is_ok());
     }    fn tap(label: &str, x: f32, y: f32) -> ActionEvidence {
         ActionEvidence { signature: format!("tap:{label}"), kind: "tap".into(), typed: vec![],
-            taps: vec![TapEvidence { x, y, label: label.into() }], back_pressed: false, back_after_typing: false }
+            taps: vec![TapEvidence { x, y, label: label.into(), after_typing: false }], back_pressed: false, back_after_typing: false }
     }
     fn batch_form(name: &str) -> ActionEvidence {
         ActionEvidence { signature: format!("batch:type:{name}"), kind: "batch".into(),
@@ -1367,5 +1425,85 @@ mod tests {
         assert!(!v.unsaved_back_reset);
         assert!(v.typed_unique().is_some());
         assert!(v.state_summary(FORM).contains("tap save/create once"));
+    }
+
+    #[test] fn create_detail_without_save_label_advances_then_read_immediately() {
+        // Exact 31 Dec 00:44 shape: typed unique record, save tap label was
+        // not inferred, destination is detail with the record visible.
+        let mut v = TaskVerifier::new("TinyTest-C2DPE");
+        v.reset_for_task(CrudKind::Create);
+        v.record_action(&batch_form("TinyTest-C2DPE"), FORM, 1280., "fp-form");
+        assert!(!v.save_tapped);
+        let detail = "TinyTest-C2DPE Tester tinytest@example.com Phone City Edit Delete";
+        assert!(v.state_summary(detail).contains("Create is complete"), "{}", v.state_summary(detail));
+        let ev = v.evaluate(detail, "fp-detail").expect("detail record visible completes create");
+        assert!(ev.contains("inferred_save=true"), "{ev}");
+        assert!(ev.contains("screen=detail"), "{ev}");
+        assert!(v.save_tapped, "save inferred from form->detail transition");
+        // Same capture, next task: Read passes immediately, no LLM needed.
+        v.reset_for_task(CrudKind::Read);
+        let ev = v.evaluate(detail, "fp-detail").expect("detail fields visible completes read immediately");
+        assert!(ev.contains("read evidence"), "{ev}");
+    }
+    #[test] fn assertion_pass_fail_are_evidence_not_fatal() {
+        let mut v = TaskVerifier::new("TinyTest-C2DPE");
+        v.reset_for_task(CrudKind::Create);
+        v.record_action(&batch_form("TinyTest-C2DPE"), FORM, 1280., "fp-form");
+        let detail = "TinyTest-C2DPE Tester tinytest@example.com Phone City Edit Delete";
+        let note = v.record_assertion("assert_text", "TinyTest-C2DPE", true, detail);
+        assert!(note.contains("passed"), "{note}");
+        assert_eq!(v.assertion_passes, 1);
+        assert!(v.asserted_record_visible);
+        assert!(v.evaluate(detail, "fp-detail").is_some(), "passing assert + detail advances create");
+        let note = v.record_assertion("assert_text", "NoSuchRecord", false, detail);
+        assert!(note.contains("failed"), "{note}");
+        assert_eq!(v.assertion_failures, 1);
+        // Delete: asserted absence after confirm completes even on a
+        // search-empty screen that does not classify as list.
+        v.reset_for_task(CrudKind::Delete);
+        v.record_action(&tap("Delete", 600., 200.), detail, 1280., "fp-detail");
+        v.record_action(&tap("Delete", 520., 770.), "Delete this contact? Cancel Delete", 1280., "fp-dialog");
+        let empty = "Search TinyTest-C2DPE No contacts found";
+        // Record text is in the search box, so absence is asserted by host
+        // checking tree+OCR for the row; verifier trusts asserted_gone.
+        let note = v.record_assertion("assert_gone", "TinyTest-C2DPE", true, "No contacts found");
+        assert!(note.contains("passed"), "{note}");
+        assert!(v.asserted_record_gone);
+        let ev = v.evaluate(empty, "fp-empty").expect("asserted absence completes delete");
+        assert!(ev.contains("asserted_gone=true"), "{ev}");
+        // Assertion state round-trips.
+        let restored = TaskVerifier::decode_state("TinyTest-C2DPE", &v.encode_state());
+        assert!(restored.asserted_record_gone && restored.assertion_passes >= 1);
+    }
+    #[test] fn bottom_tap_after_typing_infers_save_without_label() {
+        let mut v = TaskVerifier::new("TinyTest-C2DPE");
+        v.reset_for_task(CrudKind::Create);
+        // One batch: type fields, then tap the bottom primary button whose
+        // OCR/tree label was missed (empty label, y=1100 of 1280 = 86%).
+        let batch = ActionEvidence { signature: "batch:form+bottom".into(), kind: "batch".into(),
+            typed: vec!["TinyTest-C2DPE".into(), "Tester".into()],
+            taps: vec![TapEvidence { x: 360., y: 1100., label: String::new(), after_typing: true }],
+            back_pressed: false, back_after_typing: false };
+        let notes = v.record_action(&batch, FORM, 1280., "fp-form");
+        assert!(v.save_tapped, "bottom tap after typing is save: {notes:?}");
+        assert!(notes.iter().any(|n| n.contains("save_tapped=true")), "{notes:?}");
+        // A field tap before typing at the same height is not save.
+        let mut v2 = TaskVerifier::new("TinyTest-C2DPE");
+        v2.reset_for_task(CrudKind::Create);
+        let field = ActionEvidence { signature: "tap:field".into(), kind: "tap".into(), typed: vec![],
+            taps: vec![TapEvidence { x: 360., y: 1100., label: "City".into(), after_typing: false }],
+            back_pressed: false, back_after_typing: false };
+        v2.record_action(&field, FORM, 1280., "fp-form");
+        assert!(!v2.save_tapped);
+        // Update: edited value visible on detail infers save too.
+        let mut v3 = TaskVerifier::new("TinyTest-C2DPE");
+        v3.reset_for_task(CrudKind::Update);
+        v3.record_action(&ActionEvidence { signature: "type:edited".into(), kind: "type".into(),
+            typed: vec!["TinyTest-C2DPE Edited".into()], taps: vec![], back_pressed: false, back_after_typing: false },
+            "Edit Contact First name Email SAVE", 1280., "fp-edit");
+        assert!(!v3.save_tapped);
+        let ev = v3.evaluate("TinyTest-C2DPE Edited Tester tinytest@example.com Edit Delete", "fp-detail")
+            .expect("edited value on detail completes update without save label");
+        assert!(ev.contains("inferred_save=true"), "{ev}");
     }
 }

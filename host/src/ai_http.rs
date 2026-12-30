@@ -46,9 +46,12 @@ impl ChatBudget {
 pub struct ChatOptions {
     pub max_tokens: usize,
     pub reasoning_effort: Option<String>,
+    /// Full redacted request/response bodies in logs. Default false:
+    /// summaries only, so a 19KB prompt does not flood the console.
+    pub verbose: bool,
 }
 impl Default for ChatOptions {
-    fn default() -> Self { Self { max_tokens: 2048, reasoning_effort: None } }
+    fn default() -> Self { Self { max_tokens: 2048, reasoning_effort: None, verbose: false } }
 }
 impl ChatOptions {
     pub fn new(max_tokens: usize, reasoning_effort: Option<String>) -> Self {
@@ -57,19 +60,27 @@ impl ChatOptions {
             reasoning_effort: reasoning_effort
                 .map(|v| v.trim().to_ascii_lowercase())
                 .filter(|v| matches!(v.as_str(), "minimal" | "low" | "medium" | "high")),
+            verbose: false,
         }
     }
 }
 
 static LAST_WORKER_LOG: OnceLock<Mutex<String>> = OnceLock::new();
+pub fn is_waiting_log(line: &str) -> bool {
+    line.contains("waiting for LLM") || line.contains("worker: pid=") && line.contains(" waiting elapsed=")
+}
 fn note_worker_log(line: &str) {
+    // Heartbeats are status, not evidence: never let one become the
+    // "last log" quoted by the next heartbeat (recursive nesting spam).
+    if is_waiting_log(line) { return; }
     let slot = LAST_WORKER_LOG.get_or_init(|| Mutex::new(String::new()));
-    if let Ok(mut last) = slot.lock() { *last = line.chars().take(500).collect(); }
+    if let Ok(mut last) = slot.lock() { *last = truncate_log(line, 180); }
 }
 pub fn last_worker_log() -> String {
     LAST_WORKER_LOG.get().and_then(|m| m.lock().ok()).map(|v| v.clone()).unwrap_or_default()
 }
 fn worker_log(line: String) { note_worker_log(&line); eprintln!("{line}"); }
+fn worker_heartbeat(line: String) { eprintln!("{line}"); }
 
 
 #[derive(Clone, Debug, PartialEq)]
@@ -539,6 +550,12 @@ fn error_snippet_redacted(body: &str, api_key: Option<&str>) -> String {
 }
 
 
+fn request_summary(body: &str) -> String {
+    let messages = body.matches("\"role\"").count();
+    let images = body.matches("data:image/jpeg;base64,").count();
+    format!("body_bytes={} messages={} images={} max_tokens={} reasoning_effort={} (full redacted body only with llm_verbose/--ai-verbose)", body.len(), messages, images, body.split("\"max_tokens\":").nth(1).map(|rest| rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).filter(|n| !n.is_empty()).unwrap_or_else(|| "unset".into()), json_field(body, "reasoning_effort").unwrap_or_else(|| "unset".into()))
+}
+
 /// Log-safe request body: API key never appears in the body, but redact it
 /// anyway; replace screenshot base64 with its size so logs stay readable.
 fn loggable_request(body: &str, api_key: Option<&str>) -> String {
@@ -562,7 +579,7 @@ fn loggable_request(body: &str, api_key: Option<&str>) -> String {
     truncate_log(&out, 1200)
 }
 
-fn truncate_log(text: &str, max_chars: usize) -> String {
+pub fn truncate_log(text: &str, max_chars: usize) -> String {
     let flat = text.replace(['\n', '\r'], " ");
     if flat.chars().count() <= max_chars { return flat; }
     let head: String = flat.chars().take(max_chars).collect();
@@ -642,6 +659,7 @@ pub fn run_worker() -> i32 {
     let key = std::env::var("TINYDROID_AI_WORKER_KEY").ok().filter(|k| !k.is_empty());
     let vision = std::env::var("TINYDROID_AI_WORKER_VISION").map_or(false, |v| v == "1");
     let consent = std::env::var("TINYDROID_AI_WORKER_CONSENT").map_or(false, |v| v == "1");
+    let verbose = std::env::var("TINYDROID_AI_WORKER_VERBOSE").map_or(false, |v| v == "1");
     let budget = ChatBudget::new(
         std::env::var("TINYDROID_AI_WORKER_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60),
         std::env::var("TINYDROID_AI_WORKER_MAX_ATTEMPTS").ok().and_then(|v| v.parse().ok()).unwrap_or(3),
@@ -650,7 +668,7 @@ pub fn run_worker() -> i32 {
     let result = std::io::stdin().read_to_string(&mut body)
         .map_err(|e| format!("AI HTTP worker cannot read request stdin: {e}"))
         .and_then(|_| validate_endpoint(&endpoint, key.is_some(), vision, consent))
-        .and_then(|_| chat_direct(&endpoint, &model, key.as_deref(), &body, vision, budget));
+        .and_then(|_| chat_direct(&endpoint, &model, key.as_deref(), &body, vision, budget, verbose));
     let line = encode_worker_result(&result);
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}");
@@ -658,7 +676,7 @@ pub fn run_worker() -> i32 {
     0
 }
 
-fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &str, sends_image: bool, consent: bool, budget: ChatBudget) -> Result<ChatReply, String> {
+fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &str, sends_image: bool, consent: bool, budget: ChatBudget, verbose: bool) -> Result<ChatReply, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find own exe for AI HTTP worker: {e}"))?;
     worker_log(format!("AI LLM worker: spawning isolated child process {} --ai-http-worker budget={}s max_attempts={} (heap packing cannot touch its TLS buffers)", exe.display(), budget.timeout.as_secs(), budget.max_attempts));
     let mut cmd = std::process::Command::new(&exe);
@@ -668,6 +686,7 @@ fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &st
         .env("TINYDROID_AI_WORKER_MODEL", model)
         .env("TINYDROID_AI_WORKER_VISION", if sends_image { "1" } else { "0" })
         .env("TINYDROID_AI_WORKER_CONSENT", if consent { "1" } else { "0" })
+        .env("TINYDROID_AI_WORKER_VERBOSE", if verbose { "1" } else { "0" })
         .env("TINYDROID_AI_WORKER_TIMEOUT_SECS", budget.timeout.as_secs().to_string())
         .env("TINYDROID_AI_WORKER_MAX_ATTEMPTS", budget.max_attempts.to_string())
         .stdin(std::process::Stdio::piped())
@@ -718,9 +737,9 @@ fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &st
                 // one small line, so a short sleep-poll is enough; final
                 // drain below reads to EOF after exit.
                 let elapsed = started.elapsed().as_secs();
-                if elapsed >= last_heartbeat + 5 {
+                if elapsed >= last_heartbeat + 10 {
                     last_heartbeat = elapsed;
-                    worker_log(format!("AI LLM worker: pid={pid} waiting elapsed={elapsed}s/{}s budget last={:?}", budget.timeout.as_secs(), last_worker_log()));
+                    worker_heartbeat(format!("AI LLM worker: pid={pid} waiting elapsed={elapsed}s/{}s budget last={:?}", budget.timeout.as_secs(), truncate_log(&last_worker_log(), 160)));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -768,7 +787,7 @@ pub fn chat_with_budget(
     let sends_image = messages.iter().any(|m| m.has_image());
     validate_endpoint(endpoint, api_key.is_some(), vision || sends_image, consent_remote_screenshots)?;
     let body = build_request_body(model, messages);
-    chat_with_body(endpoint, model, api_key, body, vision, consent_remote_screenshots, budget, sends_image)
+    chat_with_body(endpoint, model, api_key, body, vision, consent_remote_screenshots, budget, sends_image, false)
 }
 
 pub fn chat_with_options(
@@ -784,7 +803,7 @@ pub fn chat_with_options(
     let sends_image = messages.iter().any(|m| m.has_image());
     validate_endpoint(endpoint, api_key.is_some(), vision || sends_image, consent_remote_screenshots)?;
     let body = build_request_body_with_options(model, messages, options);
-    chat_with_body(endpoint, model, api_key, body, vision, consent_remote_screenshots, budget, sends_image)
+    chat_with_body(endpoint, model, api_key, body, vision, consent_remote_screenshots, budget, sends_image, options.verbose)
 }
 
 fn chat_with_body(
@@ -796,12 +815,13 @@ fn chat_with_body(
     consent_remote_screenshots: bool,
     budget: ChatBudget,
     sends_image: bool,
+    verbose: bool,
 ) -> Result<ChatReply, String> {
     if use_worker() {
-        return chat_via_worker(endpoint, model, api_key, &body, sends_image, consent_remote_screenshots, budget);
+        return chat_via_worker(endpoint, model, api_key, &body, sends_image, consent_remote_screenshots, budget, verbose);
     }
     eprintln!("AI LLM worker: disabled (TINYDROID_AI_HTTP_IN_PROCESS=1), HTTP runs in-process");
-    chat_direct(endpoint, model, api_key, &body, sends_image, budget)
+    chat_direct(endpoint, model, api_key, &body, sends_image, budget, verbose)
 }
 
 fn chat_direct(
@@ -811,11 +831,16 @@ fn chat_direct(
     body: &str,
     sends_image: bool,
     budget: ChatBudget,
+    verbose: bool,
 ) -> Result<ChatReply, String> {
     let mut body = body.to_string();
     worker_log(format!("AI LLM request: model={model} endpoint={endpoint} vision={sends_image} body_bytes={} key={} budget={}s max_attempts={} per_attempt_timeouts=connect<=15s/read<=30s/write<=10s/overall<=remaining", body.len(), if api_key.is_some() { "present" } else { "missing" }, budget.timeout.as_secs(), budget.max_attempts));
     worker_log(format!("AI LLM request headers: Content-Type=application/json Accept=application/json Accept-Encoding=identity Connection=close Authorization={}", if api_key.is_some() { "Bearer [redacted]" } else { "none" }));
-    worker_log(format!("AI LLM request body: {}", loggable_request(&body, api_key)));
+    if verbose {
+        worker_log(format!("AI LLM request body (verbose, redacted): {}", loggable_request(&body, api_key)));
+    } else {
+        worker_log(format!("AI LLM request summary: {}", request_summary(&body)));
+    }
     let started = std::time::Instant::now();
     for attempt in 0..budget.max_attempts {
         // Fresh agent (no pooled connection reuse) and Connection: close on
@@ -851,7 +876,11 @@ fn chat_direct(
                     Ok(bytes) => {
                         let text = String::from_utf8_lossy(&bytes).into_owned();
                         worker_log(format!("AI LLM response: status={status} attempt={}/{} elapsed={}s/{}s bytes={} content_type={content_type} content_length={content_length} transfer_encoding={transfer_encoding}", attempt + 1, budget.max_attempts, started.elapsed().as_secs(), budget.timeout.as_secs(), text.len()));
-                        worker_log(format!("AI LLM response body: {}", loggable_response(&text, api_key)));
+                        if verbose {
+                            worker_log(format!("AI LLM response body (verbose, redacted): {}", loggable_response(&text, api_key)));
+                        } else {
+                            worker_log(format!("AI LLM response summary: {}", reply_body_summary(&text)));
+                        }
                         match extract_reply(&text) {
                             Some(reply) if reply.needs_content_retry() => {
                                 // finish_reason=length + content=null is
@@ -904,7 +933,11 @@ fn chat_direct(
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 let snippet = error_snippet_redacted(&text, api_key);
                 eprintln!("AI LLM HTTP error: status={status} status_text={status_text} attempt={}/{} elapsed={}s retry_after={} detail={snippet}{}", attempt + 1, budget.max_attempts, started.elapsed().as_secs(), retry_after.as_deref().unwrap_or("none"), read_error.map(|e| format!(" body_read_error={e} io_kind={:?} os_error={:?}", e.kind(), e.raw_os_error())).unwrap_or_default());
-                worker_log(format!("AI LLM response body: {}", loggable_response(&text, api_key)));
+                if verbose {
+                            worker_log(format!("AI LLM response body (verbose, redacted): {}", loggable_response(&text, api_key)));
+                        } else {
+                            worker_log(format!("AI LLM response summary: {}", reply_body_summary(&text)));
+                        }
                 let server_wait = if status == 429 { rate_limit_wait(retry_after.as_deref(), &text) } else { None };
                 if let Some(delay) = budget.bounded_delay(started, retry_delay_bounded(status, attempt, server_wait, budget.max_attempts)) {
                     worker_log(format!("AI LLM retrying in {:.1}s{} (budget {}s)", delay.as_secs_f64(), if server_wait.is_some() { " (server rate-limit wait)" } else { "" }, budget.timeout.as_secs()));
@@ -1128,11 +1161,34 @@ mod tests {
         let body = build_request_body_with_options("m", &[Message::text("user", "hi")], &opts);
         assert!(body.contains(r#""max_tokens":4096"#));
         assert!(body.contains(r#""reasoning_effort":"low""#));
-        assert_eq!(ChatOptions::new(10, Some("bogus".into())), ChatOptions { max_tokens: 128, reasoning_effort: None });
+        assert_eq!(ChatOptions::new(10, Some("bogus".into())), ChatOptions { max_tokens: 128, reasoning_effort: None, verbose: false });
         // Empty-content retry body: concise note appended, tokens raised.
         let retry = empty_content_retry_body(&plain, 2);
         assert!(retry.contains("empty/null content"));
         assert!(retry.contains(r#""max_tokens":4096"#));
         assert!(retry.contains(r#""role":"user""#));
+    }
+
+    #[test]
+    fn waiting_logs_never_nest_and_truncate() {
+        assert!(is_waiting_log("AI step 14 waiting for LLM 20s/60s budget attempt 1/3 model m last_worker=\"x\""));
+        assert!(is_waiting_log("AI LLM worker: pid=123 waiting elapsed=20s/60s budget last=\"x\""));
+        assert!(!is_waiting_log("AI LLM attempt 1/3 elapsed=0s/60s request_sent=true"));
+        note_worker_log("AI LLM attempt 1/3 elapsed=0s/60s request_sent=true");
+        note_worker_log("AI LLM worker: pid=123 waiting elapsed=10s/60s budget last=\"AI LLM attempt 1/3\"");
+        note_worker_log("AI step 14 waiting for LLM 10s/60s budget last_worker=\"nested\"");
+        assert_eq!(last_worker_log(), "AI LLM attempt 1/3 elapsed=0s/60s request_sent=true",
+            "heartbeat must not become the quoted last log");
+        let long = "x".repeat(500);
+        let cut = truncate_log(&long, 160);
+        assert!(cut.len() < 200 && cut.contains("truncated 340 chars"), "{cut}");
+        note_worker_log(&long);
+        assert!(last_worker_log().len() < 230, "stored last log is truncated");
+        // Default request log is a summary, not the 19KB body.
+        let body = build_request_body("m", &[Message::text("user", "hello ".repeat(3000))]);
+        let summary = request_summary(&body);
+        assert!(summary.contains("body_bytes=") && summary.contains("messages=1"), "{summary}");
+        assert!(!summary.contains("hello hello"), "summary must not dump prompt: {summary}");
+        assert!(summary.len() < 220, "{summary}");
     }
 }

@@ -28,6 +28,9 @@ llm_retries: 3
 llm_max_tokens: 2048
 # Optional, only sent when set (some providers reject the field):
 # reasoning_effort: low
+# Full redacted LLM request/response bodies in logs. Default false:
+# one-line summaries only, waiting status every 10s, no nested heartbeats.
+llm_verbose: false
 # How long to wait after launching an app for its first meaningful frame
 # (foreground activity drawn, not launcher/status-only pixels).
 launch_timeout_secs: 30

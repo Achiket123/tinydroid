@@ -27,6 +27,7 @@ pub struct Config {
     pub llm_retries: usize,
     pub llm_max_tokens: usize,
     pub reasoning_effort: Option<String>,
+    pub llm_verbose: bool,
     pub settle_secs: u64,
     pub save: Option<String>,
     pub replay: Option<String>,
@@ -455,7 +456,9 @@ pub fn execute(m: &mut Machine, action: &Action, settle: &mut impl FnMut(&mut Ma
         Action::Wait(ms) => settle(m, (*ms).min(10_000), false),
         Action::Done(summary) => return Ok(Some(format!("Done: {summary}"))),
         Action::AskUser(question) => return Ok(Some(format!("Ask user: {question}"))),
-        Action::AssertText(_) | Action::AssertElement(_) | Action::AssertGone(_) => return Err("assertion must be checked against the current screen".into()),
+        // Assertions are checked by the caller against the current capture
+        // (tree + OCR). Executing one is a no-op, never a fatal error.
+        Action::AssertText(_) | Action::AssertElement(_) | Action::AssertGone(_) => return Ok(None),
         Action::TapElement(_) => return Err("unresolved tap_element action".into()),
         Action::Batch(actions) => {
             // Predictable series (form filling) in one LLM call: run each
@@ -805,7 +808,7 @@ fn action_evidence(action: &Action, tree: &str, ocr: Option<&OcrResult>) -> Acti
                 if ["save", "submit", "create contact", "add contact", "create record", "add record", "create item", "add item"]
                     .iter().any(|w| n == *w || n.starts_with(&format!("{w} "))) { *seen_save = true; }
                 sig.push(format!("tap@{},{}:{}", (*x / 40.).round() as i32, (*y / 40.).round() as i32, n));
-                out.taps.push(TapEvidence { x: *x, y: *y, label });
+                out.taps.push(TapEvidence { x: *x, y: *y, label, after_typing: *seen_typed });
             }
             Action::TapElement(id) => sig.push(format!("tap_element:{id}")),
             Action::Type(text) => { sig.push(format!("type:{}", crate::ai_agent::normalize_words(text))); out.typed.push(text.clone()); *seen_typed = true; }
@@ -1924,10 +1927,19 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 eprintln!("AI task verifier: {note}");
                 push_event(&controls, "thinking", &format!("Task verifier: {note}"));
             }
-            if let Some(evidence) = verifier.evaluate(&screen_text, &current_fingerprint) {
+            // One capture can satisfy consecutive tasks: Create landing on
+            // detail also satisfies Read when detail fields are visible.
+            // Advance both here, without an LLM call between them.
+            let mut advanced_on_capture = false;
+            loop {
+                if verifier.kind == CrudKind::Other { break; }
+                let Some(evidence) = verifier.evaluate(&screen_text, &current_fingerprint) else { break };
                 eprintln!("AI task verifier: {evidence} -> task {}/{} done, advancing without LLM done", task_idx + 1, tasks.len());
                 push_event(&controls, "thinking", &format!("Task verifier: {evidence} -> task done, advancing"));
                 complete_verified_task!(evidence, step);
+                advanced_on_capture = true;
+            }
+            if advanced_on_capture {
                 continue;
             } else {
                 eprintln!("AI task verifier: {} not complete yet; {}", verifier.kind.as_str(), verifier.state_summary(&screen_text));
@@ -2003,21 +2015,21 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         let vision = config.vision;
         let consent = config.consent_remote_screenshots;
         let budget = ai_http::ChatBudget::new(config.llm_timeout_secs, config.llm_retries);
-        let options = ai_http::ChatOptions::new(config.llm_max_tokens, config.reasoning_effort.clone());
+        let mut options = ai_http::ChatOptions::new(config.llm_max_tokens, config.reasoning_effort.clone()); options.verbose = config.llm_verbose;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || { let result = ai_http::chat_with_options(&endpoint, &model, key.as_deref(), &request, vision, consent, budget, &options); let _ = tx.send(result); });
         let wait_started = Instant::now();
         let mut last_wait_log = 0u64;
         let response = loop {
             let waited = wait_started.elapsed().as_secs();
-            if waited >= last_wait_log + 2 {
+            if waited >= last_wait_log + 10 {
                 last_wait_log = waited;
                 let last = ai_http::last_worker_log();
                 let attempt = last.split("attempt ").nth(1).and_then(|x| x.split('/').next()).unwrap_or("?").trim().to_string();
-                let msg = format!("step {step} waiting for LLM {waited}s/{}s budget attempt {attempt}/{} model {} last_worker={last:?}", config.llm_timeout_secs, config.llm_retries, config.model);
+                let msg = format!("step {step} waiting for LLM {waited}s/{}s budget attempt {attempt}/{} model {} last_worker={:?}", config.llm_timeout_secs, config.llm_retries, config.model, ai_http::truncate_log(&last, 160));
                 eprintln!("AI {msg}");
                 set_status(&controls, &msg);
-                push_event(&controls, "thinking", &format!("Waiting for LLM: {waited}s/{}s budget, attempt {attempt}/{}, model {}, last worker log: {last}", config.llm_timeout_secs, config.llm_retries, config.model));
+                push_event(&controls, "thinking", &format!("Waiting for LLM: {waited}s/{}s budget, attempt {attempt}/{}, model {}, last worker log: {}", config.llm_timeout_secs, config.llm_retries, config.model, ai_http::truncate_log(&last, 160)));
             }
             if start.elapsed() >= timeout {
                 let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (LLM budget {}s, model {}, endpoint {})", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx].title, config.llm_timeout_secs, config.model, config.endpoint);
@@ -2123,22 +2135,97 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             continue;
         }
         push_event(&controls, "tool", &replay_line(&action));
-        match &action {
-            Action::AssertText(text) => {
-                if !ai_ocr::text_contains(&tree_fp.normalized_text, text) {
-                    ensure_current_ocr(m, settle, config, &mut current_ocr, &current_frame, &mut ocr_warned)?;
+        if matches!(action, Action::AssertText(_) | Action::AssertElement(_) | Action::AssertGone(_)) {
+            // Assertions are host-checked against this capture (tree + OCR,
+            // forcing OCR when tree text cannot settle it). Pass is task
+            // evidence; fail is model feedback. Neither closes the run.
+            let (kind, text, passed, source) = match &action {
+                Action::AssertText(text) => {
+                    let tree_present = ai_ocr::text_contains(&tree_fp.normalized_text, text);
+                    if !tree_present && current_ocr.is_none() && config.ocr_mode != OcrMode::Off {
+                        if let Err(e) = ensure_current_ocr(m, settle, config, &mut current_ocr, &current_frame, &mut ocr_warned) {
+                            eprintln!("AI assertion warning: OCR unavailable for assert_text {text:?}: {e}; checking tree only");
+                        }
+                    }
+                    let ocr_present = current_ocr.as_ref().is_some_and(|ocr| ocr.contains(text));
+                    ("assert_text", text.clone(), tree_present || ocr_present,
+                     if tree_present && ocr_present { "tree+ocr" } else if tree_present { "tree" } else if ocr_present { "ocr" } else { "none" })
                 }
-                if !(ai_ocr::text_contains(&tree_fp.normalized_text, text) || current_ocr.as_ref().is_some_and(|ocr| ocr.contains(text))) { let failure = format!("assert_text failed: {text:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); }
-            }
-            Action::AssertElement(id) => { if !targets.get(id).is_some_and(|target| target.enabled) { let failure = format!("assert_element failed: {id:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); } }
-            Action::AssertGone(id) => {
-                let tree_present = targets.get(id).is_some_and(|target| target.enabled) || ai_ocr::text_contains(&tree_fp.normalized_text, id);
-                if !tree_present && ai_ocr::normalize_text(id).len() >= 3 {
-                    ensure_current_ocr(m, settle, config, &mut current_ocr, &current_frame, &mut ocr_warned)?;
+                Action::AssertElement(id) => {
+                    let tree_present = targets.get(id).is_some_and(|target| target.enabled)
+                        || ai_ocr::text_contains(&tree_fp.normalized_text, id);
+                    if !tree_present && current_ocr.is_none() && config.ocr_mode != OcrMode::Off {
+                        if let Err(e) = ensure_current_ocr(m, settle, config, &mut current_ocr, &current_frame, &mut ocr_warned) {
+                            eprintln!("AI assertion warning: OCR unavailable for assert_element {id:?}: {e}; checking tree only");
+                        }
+                    }
+                    let ocr_present = current_ocr.as_ref().is_some_and(|ocr| ocr.contains(id));
+                    ("assert_element", id.clone(), tree_present || ocr_present,
+                     if tree_present && ocr_present { "tree+ocr" } else if tree_present { "tree" } else if ocr_present { "ocr" } else { "none" })
                 }
-                if tree_present || (ai_ocr::normalize_text(id).len() >= 3 && current_ocr.as_ref().is_some_and(|ocr| ocr.contains(id))) { let failure = format!("assert_gone failed: {id:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); }
+                Action::AssertGone(id) => {
+                    let tree_present = targets.get(id).is_some_and(|target| target.enabled)
+                        || ai_ocr::text_contains(&tree_fp.normalized_text, id);
+                    if !tree_present && current_ocr.is_none() && config.ocr_mode != OcrMode::Off
+                        && ai_ocr::normalize_text(id).len() >= 3 {
+                        if let Err(e) = ensure_current_ocr(m, settle, config, &mut current_ocr, &current_frame, &mut ocr_warned) {
+                            eprintln!("AI assertion warning: OCR unavailable for assert_gone {id:?}: {e}; checking tree only");
+                        }
+                    }
+                    let ocr_present = ai_ocr::normalize_text(id).len() >= 3
+                        && current_ocr.as_ref().is_some_and(|ocr| ocr.contains(id));
+                    ("assert_gone", id.clone(), !(tree_present || ocr_present),
+                     if tree_present && ocr_present { "tree+ocr" } else if tree_present { "tree" } else if ocr_present { "ocr" } else { "absent-tree+ocr" })
+                }
+                _ => unreachable!(),
+            };
+            let current_screen_text = format!("{} {}", tree_fp.normalized_text, current_ocr.as_ref().map(|o| o.text.as_str()).unwrap_or(""));
+            let note = verifier.record_assertion(kind, &text, passed, &current_screen_text);
+            eprintln!("AI assertion: {note} source={source}");
+            push_event(&controls, "thinking", &format!("Assertion: {note} source={source}"));
+            assertions.push(note.clone());
+            agent_report.assertions.push((format!("{kind} {text:?}: {note}"), passed));
+            agent_report.steps.push(StepRecord { step, task: tasks[task_idx].title.clone(), screen_hash: current_fingerprint.clone(), tree_empty: tree.is_empty(), action: replay_line(&action) });
+            memory.record("assertion", &note);
+            if let Some((path, file)) = save_file.as_mut() {
+                if !ai_file::append_line_nonfatal("AI replay", std::path::Path::new(path), file, &replay_line(&action)) {
+                    eprintln!("AI warning: replay saving disabled after write failure; continuing run");
+                    save_file = None;
+                }
             }
-            _ => {},
+            let _ = verifier.record_action(&proposed_evidence, &current_screen_text, height as f32, &current_fingerprint);
+            task_actions += 1;
+            history.push(ai_http::Message::text("assistant", response_text.clone()));
+            if !passed && verifier.assertion_failures >= 3 {
+                let summary = format!("AI task {}/{} failed after 3 assertion failures: {note}", task_idx + 1, tasks.len());
+                agent_report.summary = summary.clone();
+                memory.record("bug", &format!("goal={goal} {summary}"));
+                if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
+                write_report(config, false, &summary, executed + 1, start.elapsed().as_millis() as u64, assertions.clone());
+                return Err(summary);
+            }
+            history.push(ai_http::Message::text("user", if passed {
+                format!("Assertion result: {note} source={source}. {} Current task {}/{}: {}. Continue with the next expected action; do not repeat this assertion.", verifier.state_summary(&current_screen_text), task_idx + 1, tasks.len(), tasks[task_idx].title)
+            } else {
+                format!("Assertion result: {note} source={source}. The assertion did not pass on the current screen; this is feedback, not a run failure. {} Current task {}/{}: {}. Choose a different action to reach or verify the expected state; do not repeat the same assertion on the same screen.", verifier.state_summary(&current_screen_text), task_idx + 1, tasks.len(), tasks[task_idx].title)
+            }));
+            prune_history(&mut history);
+            // A passing assertion can complete Create and then Read on the
+            // same detail capture. Advance consecutive tasks now.
+            let mut advanced_on_assertion = false;
+            loop {
+                if verifier.kind == CrudKind::Other { break; }
+                let Some(evidence) = verifier.evaluate(&current_screen_text, &current_fingerprint) else { break };
+                eprintln!("AI task verifier: {evidence} -> task {}/{} done, advancing without LLM done", task_idx + 1, tasks.len());
+                push_event(&controls, "thinking", &format!("Task verifier: {evidence} -> task done, advancing"));
+                complete_verified_task!(evidence, step);
+                advanced_on_assertion = true;
+            }
+            if !advanced_on_assertion {
+                executed += 1;
+                save_state!(step + 1);
+            }
+            continue;
         }
         // Combined tree + OCR + tile + perceptual fingerprint: canvas-only
         // screens and one-digit text changes are distinct screens.

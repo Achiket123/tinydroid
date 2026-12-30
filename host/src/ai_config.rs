@@ -25,6 +25,8 @@ pub struct FileConfig {
     /// Optional reasoning_effort sent to the provider (minimal/low/medium/high).
     /// Unset = field omitted, so providers that reject it keep working.
     pub reasoning_effort: Option<String>,
+    /// Full redacted LLM request/response bodies in logs (default summary only).
+    pub llm_verbose: Option<bool>,
     pub max_steps: Option<usize>,
     pub settle_secs: Option<u64>,
     /// Minimum seconds between LLM requests (rate-limit pacing).
@@ -149,6 +151,7 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
                     _ => return Err(bad("minimal, low, medium, high or none")),
                 });
             }
+            "llm_verbose" | "ai_verbose" | "verbose_llm" | "ai_llm_verbose" => b(&mut c.llm_verbose)?,
             "max_steps" | "ai_max_steps" => z(&mut c.max_steps)?,
             "settle" | "settle_secs" | "ai_settle_secs" => u(&mut c.settle_secs)?,
             "min_interval_secs" | "pacing_secs" | "pacing" | "rate_limit_secs" | "ai_min_interval_secs" => u(&mut c.min_interval_secs)?,
@@ -284,6 +287,9 @@ mod tests {
         assert_eq!(l.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(parse("reasoning_effort: none\n").unwrap().reasoning_effort.as_deref(), Some(""));
         assert!(parse("reasoning_effort: extreme\n").is_err());
+        assert_eq!(parse("llm_verbose: true\n").unwrap().llm_verbose, Some(true));
+        assert_eq!(parse("ai_verbose: false\n").unwrap().llm_verbose, Some(false));
+        assert_eq!(parse("model: m\n").unwrap().llm_verbose, None);
     }
 
     #[test]
