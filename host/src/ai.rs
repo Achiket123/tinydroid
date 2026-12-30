@@ -1,5 +1,6 @@
 use crate::ai_agent::{AppEdgeMemory, AppScreenMemory, Assertion, Memory, Report as AgentReport, StepRecord, Task, hash_text};
 use crate::ai_explore::{self, EdgeRecord, EdgeStatus, ExploreSettings, Graph, NodeRecord, Safety, StopReason};
+use crate::ai_file;
 use crate::ai_http;
 use crate::ai_ocr::{self, OcrError, OcrMode, OcrResult};
 use tinydroid_core::machine::Machine;
@@ -1094,7 +1095,8 @@ fn resume_state_path(resume: bool) -> std::path::PathBuf {
     path
 }
 fn save_resume_state(path: &std::path::Path, state: &ResumeState) {
-    if let Err(e) = std::fs::write(path, state.encode()) { eprintln!("AI resume: cannot save state {}: {e}", path.display()); }
+    // State is resume evidence; a buffer-invalid write must not kill the run.
+    ai_file::write_text_nonfatal("AI resume state", path, &state.encode());
 }
 
 fn json_escape(s: &str) -> String { ai_http::json_string(s) }
@@ -1103,7 +1105,7 @@ fn write_report(config: &Config, passed: bool, summary: &str, steps: usize, elap
     let Some(path) = &config.report else { return };
     let failure_json = failures.iter().map(|x| json_escape(x)).collect::<Vec<_>>().join(",");
     let text = format!("{{\"passed\":{},\"summary\":{},\"steps\":{},\"elapsed_ms\":{},\"failures\":[{}]}}", passed, json_escape(summary), steps, elapsed_ms, failure_json);
-    if let Err(e) = std::fs::write(path, text) { eprintln!("cannot write AI report {path}: {e}"); }
+    ai_file::write_text_nonfatal("AI report", std::path::Path::new(path), &text);
 }
 
 fn create_screenshot_run_dir(root: &str) -> Result<std::path::PathBuf, String> {
@@ -1285,8 +1287,10 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     }
 
     let api_key = api_key(&config.api_key_env)?;
-    let screenshot_run_dir = create_screenshot_run_dir(&config.screenshot_dir)?;
-    println!("AI screenshots: {}", screenshot_run_dir.display());
+    let screenshot_run_dir = match create_screenshot_run_dir(&config.screenshot_dir) {
+        Ok(dir) => { println!("AI screenshots: {}", dir.display()); Some(dir) }
+        Err(e) => { eprintln!("AI warning: {e}; screenshot_saved=false, continuing run with in-memory screenshots"); None }
+    };
     // Preserve step/task across the re-exec that an app Open triggers.
     let state_path = resume_state_path(config.resume);
     let resumed = if config.resume {
@@ -1356,15 +1360,16 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         ai_http::Message::text("user", format!("{planner}Goal: {goal}\nTasks:\n{}\nDo only the current task; output done only after performing it and seeing evidence.{} Task {}/{}: {}", tasks.iter().enumerate().map(|(i,t)| format!("{}. {}", i+1, t.title)).collect::<Vec<_>>().join("\n"), if resumed.is_some() { " This run resumed after an app launch; earlier tasks already passed, do not restart them." } else { "" }, task_idx + 1, tasks.len(), tasks[task_idx].title)),
     ];
     let mut seen = std::collections::VecDeque::<String>::new();
-    let mut save_file = config.save.as_ref().map(|p| {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(resumed.is_none())
-            .open(p)
-            .map(|f| (p.clone(), f))
-            .map_err(|e| format!("cannot open AI replay {p}: {e}"))
-    }).transpose()?;
+    let mut save_file = config.save.as_ref().and_then(|p| {
+        if let Some(parent) = std::path::Path::new(p).parent() {
+            if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+        }
+        if resumed.is_none() { ai_file::write_bytes_nonfatal("AI replay", std::path::Path::new(p), b""); }
+        match OpenOptions::new().create(true).write(true).append(true).open(p) {
+            Ok(f) => Some((p.clone(), f)),
+            Err(e) => { eprintln!("AI warning: cannot open AI replay {p}: {e}; screenshot_saved=false, continuing run without replay file"); None }
+        }
+    });
     let mut assertions = Vec::<String>::new();
     let mut executed = resumed.as_ref().map(|st| st.executed).unwrap_or(0);
     let mut last_llm: Option<Instant> = None;
@@ -1498,8 +1503,11 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                     ocr: current_ocr.clone(),
                 });
                 current_frame = Some((captured.clean_pixels.clone(), captured.width, captured.height));
-                let path = screenshot_run_dir.join(format!("step-{step:03}.jpg"));
-                std::fs::write(&path, &captured.jpeg).map_err(|e| format!("cannot save AI screenshot {}: {e}", path.display()))?;
+                let screenshot_saved = match &screenshot_run_dir {
+                    Some(dir) => ai_file::write_bytes_nonfatal("AI screenshot", &dir.join(format!("step-{step:03}.jpg")), &captured.jpeg).saved,
+                    None => false,
+                };
+                if !screenshot_saved { eprintln!("AI step {step}: screenshot_saved=false; continuing with in-memory screenshot for LLM/OCR"); }
                 let screen = format!("{screen}\nShot {}x{} downscaled; reply coords in original {width}x{height}.{watcher_note}{ocr_prompt}", captured.scaled_width, captured.scaled_height);
                 if config.vision { history.push(ai_http::Message::with_image("user", screen, ai_http::b64(&captured.jpeg))) } else { history.push(ai_http::Message::text("user", screen)); }
             }
@@ -1630,7 +1638,12 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             }
             _ => {}
         }
-        if let Some((_path, file)) = save_file.as_mut() { writeln!(file, "{}", replay_line(&action)).map_err(|e| format!("cannot write AI replay: {e}"))?; }
+        if let Some((path, file)) = save_file.as_mut() {
+            if !ai_file::append_line_nonfatal("AI replay", std::path::Path::new(path), file, &replay_line(&action)) {
+                eprintln!("AI warning: replay saving disabled after write failure; continuing run");
+                save_file = None;
+            }
+        }
         history.push(ai_http::Message::text("assistant", response_text.clone()));
         prune_history(&mut history);
         executed += 1;
@@ -1853,16 +1866,19 @@ impl Explorer {
         let _ = std::fs::create_dir_all(self.dir.join("nodes"));
         let _ = std::fs::create_dir_all(self.dir.join("edges"));
         let dir_text = self.dir.to_string_lossy().into_owned();
-        let _ = std::fs::write(self.dir.join("state.txt"), ai_explore::encode_state(&self.graph, &dir_text));
-        let _ = std::fs::write(self.dir.join("graph.json"), ai_explore::graph_json(&self.graph, &self.settings));
-        let _ = std::fs::write(self.dir.join("manifest.json"), ai_explore::manifest_json(&self.graph, &self.settings, &dir_text));
-        let _ = std::fs::write(self.dir.join("events.jsonl"), self.graph.events.join("\n") + "\n");
-        let _ = std::fs::write(self.dir.join("replay.jsonl"), self.graph.replay.join("\n") + if self.graph.replay.is_empty() { "" } else { "\n" });
-        let _ = std::fs::write(self.dir.join("report.html"), ai_explore::report_html(&self.graph, &self.settings));
+        ai_file::write_text_nonfatal("explore state", &self.dir.join("state.txt"), &ai_explore::encode_state(&self.graph, &dir_text));
+        ai_file::write_text_nonfatal("explore graph", &self.dir.join("graph.json"), &ai_explore::graph_json(&self.graph, &self.settings));
+        ai_file::write_text_nonfatal("explore manifest", &self.dir.join("manifest.json"), &ai_explore::manifest_json(&self.graph, &self.settings, &dir_text));
+        ai_file::write_text_nonfatal("explore events", &self.dir.join("events.jsonl"), &(self.graph.events.join("\n") + "\n"));
+        ai_file::write_text_nonfatal("explore replay", &self.dir.join("replay.jsonl"), &(self.graph.replay.join("\n") + if self.graph.replay.is_empty() { "" } else { "\n" }));
+        ai_file::write_text_nonfatal("explore report", &self.dir.join("report.html"), &ai_explore::report_html(&self.graph, &self.settings));
     }
-    fn save_frame(&self, obs: &ScreenObs, rel: &str) {
+    fn save_frame(&self, obs: &ScreenObs, rel: &str) -> bool {
         let (_, _, jpeg) = encode_sized(&obs.captured.clean_pixels, obs.captured.width, obs.captured.height, 720, 55, 160 * 1024);
-        if !jpeg.is_empty() { let _ = std::fs::write(self.dir.join(rel), jpeg); }
+        if jpeg.is_empty() { return false; }
+        let saved = ai_file::write_bytes_nonfatal("explore frame", &self.dir.join(rel), &jpeg).saved;
+        if !saved { eprintln!("AI explore: screenshot_saved=false frame={rel}; continuing exploration"); }
+        saved
     }
     fn record_screen_memory(&mut self, node_id: &str) {
         if !self.settings.memory { return; }

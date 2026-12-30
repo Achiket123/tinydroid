@@ -33,6 +33,7 @@ mod web;
 mod card;
 mod vault;
 mod ai;
+mod ai_file;
 mod ai_explore;
 mod ai_config;
 mod ai_ocr;

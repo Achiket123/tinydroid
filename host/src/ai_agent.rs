@@ -90,7 +90,7 @@ impl Report {
         let tasks = self.tasks.iter().map(|t| crate::ai_http::json_string(t)).collect::<Vec<_>>().join(",");
         format!("{{\"goal\":{},\"tasks\":[{}],\"passed\":{},\"summary\":{},\"steps\":[{}],\"assertions\":[{}]}}", crate::ai_http::json_string(&self.goal), tasks, self.passed, crate::ai_http::json_string(&self.summary), steps, asserts)
     }
-    pub fn write(&self, path: &str) -> Result<(), String> { std::fs::write(path, self.to_json()).map_err(|e| format!("cannot write report {path}: {e}")) }
+    pub fn write(&self, path: &str) -> Result<(), String> { let outcome = crate::ai_file::write_text_nonfatal("agent report", std::path::Path::new(path), &self.to_json()); if outcome.saved { Ok(()) } else { Err(format!("cannot write report {path}: {}", outcome.error.unwrap_or_default())) } }
 }
 
 pub fn hash_text(s: &str) -> String { // FNV-1a, stable screen identity
