@@ -29,6 +29,14 @@ pub struct Config {
     pub report: Option<String>,
     pub memory: Option<String>,
     pub screenshot_dir: String,
+    /// Name of the env var (or .env entry) holding the API key.
+    pub api_key_env: String,
+    /// Minimum seconds between LLM requests; 0 or unlimited_tokens = no pacing.
+    pub min_interval_secs: u64,
+    pub unlimited_tokens: bool,
+    pub screenshot_max_dim: usize,
+    pub screenshot_quality: i32,
+    pub screenshot_max_bytes: usize,
     /// True when this process is the re-exec after an app Open: resume
     /// step/task from the state file instead of restarting at step 1.
     pub resume: bool,
@@ -353,12 +361,14 @@ pub fn execute(m: &mut Machine, action: &Action, settle: &mut impl FnMut(&mut Ma
 
 fn replay_action(line: &str) -> Result<Action, String> { parse_action(line) }
 
-fn dotenv_key(contents: &str) -> Option<String> {
+fn dotenv_key(contents: &str) -> Option<String> { dotenv_value(contents, "TINYDROID_AI_KEY") }
+
+fn dotenv_value(contents: &str, wanted: &str) -> Option<String> {
     contents.lines().find_map(|line| {
         let line = line.trim();
         let line = line.strip_prefix("export ").unwrap_or(line);
         let (name, value) = line.split_once('=')?;
-        if name.trim() != "TINYDROID_AI_KEY" { return None; }
+        if name.trim() != wanted { return None; }
         let value = value.trim();
         let value = match value.as_bytes().first().copied() {
             Some(q @ (b'"' | b'\'')) => { let end = value.as_bytes()[1..].iter().position(|b| *b == q)? + 1; &value[1..end] }
@@ -368,18 +378,23 @@ fn dotenv_key(contents: &str) -> Option<String> {
     })
 }
 
-fn api_key() -> Result<Option<String>, String> {
-    match std::env::var("TINYDROID_AI_KEY") {
-        Ok(key) => return Ok((!key.is_empty()).then_some(key)),
-        Err(std::env::VarError::NotPresent) => {},
-        Err(std::env::VarError::NotUnicode(_)) => return Err("TINYDROID_AI_KEY must be valid Unicode".into()),
+fn api_key(env_name: &str) -> Result<Option<String>, String> {
+    // config.yaml names the variable (api_key_env); the key itself stays
+    // in the environment or .env, never in the config file.
+    for name in [env_name, "TINYDROID_AI_KEY"] {
+        match std::env::var(name) {
+            Ok(key) if !key.is_empty() => return Ok(Some(key)),
+            Ok(_) => {},
+            Err(std::env::VarError::NotPresent) => {},
+            Err(std::env::VarError::NotUnicode(_)) => return Err(format!("{name} must be valid Unicode")),
+        }
     }
     let text = match std::fs::read_to_string(".env") {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read .env: {e}")),
     };
-    Ok(dotenv_key(&text))
+    Ok(dotenv_value(&text, env_name).or_else(|| dotenv_key(&text)))
 }
 
 fn capture_tree(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>) -> String {
@@ -434,16 +449,24 @@ fn downscale(pixels: &[u32], w: usize, h: usize, sw: usize, sh: usize) -> Vec<u3
 }
 
 fn encode_compressed(pixels: &[u32], w: usize, h: usize) -> (usize, usize, Vec<u8>) {
-    let mut max_dim = SCREENSHOT_MAX_DIM;
-    let mut quality = SCREENSHOT_QUALITY;
+    encode_sized(pixels, w, h, SCREENSHOT_MAX_DIM, SCREENSHOT_QUALITY, SCREENSHOT_MAX_BYTES)
+}
+
+/// Size/quality/budget come from config.yaml (screenshot: section), so an
+/// unlimited-token setup can send big, sharp screenshots; the defaults
+/// stay small for free-tier token budgets.
+fn encode_sized(pixels: &[u32], w: usize, h: usize, max_dim: usize, quality: i32, max_bytes: usize) -> (usize, usize, Vec<u8>) {
+    let floor = max_dim.min(240).max(1);
+    let mut max_dim = max_dim.max(1);
+    let mut quality = quality.clamp(5, 95);
     loop {
         let (sw, sh) = scaled_dimensions(w, h, max_dim);
         let small = downscale(pixels, w, h, sw, sh);
         let jpeg = tinydroid_core::gfx::jpeg::encode(sw, sh, quality, &|x, y| small.get(y * sw + x).copied().unwrap_or(0));
-        if jpeg.len() <= SCREENSHOT_MAX_BYTES || max_dim <= 240 {
+        if jpeg.len() <= max_bytes || max_dim <= floor {
             return (sw, sh, jpeg);
         }
-        max_dim = (max_dim * 3 / 4).max(240);
+        max_dim = (max_dim * 3 / 4).max(floor);
         quality = quality.saturating_sub(5).max(20);
     }
 }
@@ -497,12 +520,14 @@ fn prune_tree(tree: &str) -> String {
 }
 
 /// Minimum spacing between LLM requests so a ~7000 TPM budget is not blown
-/// by back-to-back steps. Override with TINYDROID_AI_MIN_INTERVAL_SECS (0=off).
-fn min_llm_interval() -> Duration {
+/// by back-to-back steps. config.yaml pacing_secs sets it; unlimited_tokens
+/// (or pacing 0) disables it. TINYDROID_AI_MIN_INTERVAL_SECS still wins.
+fn min_llm_interval(config: &Config) -> Duration {
+    if config.unlimited_tokens { return Duration::ZERO; }
     std::env::var("TINYDROID_AI_MIN_INTERVAL_SECS").ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(12))
+        .unwrap_or(Duration::from_secs(config.min_interval_secs))
 }
 fn pace_delay(since_last: Duration, min_interval: Duration) -> Duration {
     min_interval.saturating_sub(since_last)
@@ -513,7 +538,7 @@ fn pace_delay(since_last: Duration, min_interval: Duration) -> Duration {
 /// 2s budget killed the run right after Open with an empty tree.
 const CAPTURE_TIMEOUT_SECS: u64 = 10;
 
-fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), tree: &str) -> Result<(usize, usize, Vec<u8>), String> {
+fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), tree: &str, config: &Config) -> Result<(usize, usize, Vec<u8>), String> {
     let started = Instant::now();
     let end = started + Duration::from_secs(CAPTURE_TIMEOUT_SECS);
     let mut attempts = 0usize;
@@ -533,7 +558,7 @@ fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64
     if w == 0 || h == 0 { return Err(format!("screenshot capture failed: screen size is {w}x{h} after {:.1}s ({attempts} attempts)", started.elapsed().as_secs_f64())); }
     if pixels.len() < (w as usize) * (h as usize) { return Err(format!("screenshot capture failed: frame has {} pixels, expected {} for {w}x{h}", pixels.len(), (w as usize) * (h as usize))); }
     overlay_clickables(w as usize, h as usize, &mut pixels, tree);
-    let (sw, sh, jpeg) = encode_compressed(&pixels, w as usize, h as usize);
+    let (sw, sh, jpeg) = encode_sized(&pixels, w as usize, h as usize, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes);
     eprintln!("AI screenshot: {w}x{h} -> {sw}x{sh} jpeg_bytes={} capture_wait={:.1}s attempts={attempts}", jpeg.len(), started.elapsed().as_secs_f64());
     if jpeg.is_empty() { return Err(format!("screenshot capture failed: JPEG encode produced 0 bytes for {w}x{h}")); }
     Ok((sw, sh, jpeg))
@@ -636,7 +661,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         return Err(format!("AI replay assertion failed: {summary}"))
     }
 
-    let api_key = api_key()?;
+    let api_key = api_key(&config.api_key_env)?;
     let screenshot_run_dir = create_screenshot_run_dir(&config.screenshot_dir)?;
     println!("AI screenshots: {}", screenshot_run_dir.display());
     // Preserve step/task across the re-exec that an app Open triggers.
@@ -661,7 +686,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     }
     let start = Instant::now() - Duration::from_millis(resumed.as_ref().map(|st| st.elapsed_ms).unwrap_or(0));
     let timeout = Duration::from_secs(config.timeout_secs.clamp(30, 1800));
-    eprintln!("AI run: goal={goal:?} model={} endpoint={} vision={} max_steps={} timeout={}s key={}", config.model, config.endpoint, config.vision, config.max_steps, timeout.as_secs(), if api_key.is_some() { "present" } else { "missing" });
+    eprintln!("AI run: goal={goal:?} model={} endpoint={} vision={} max_steps={} timeout={}s settle={}s pacing={} screenshot<={}px/q{}/{}KB key={} ({})", config.model, config.endpoint, config.vision, config.max_steps, timeout.as_secs(), config.settle_secs, if config.unlimited_tokens { "off (unlimited tokens)".to_string() } else { format!("{}s", min_llm_interval(config).as_secs()) }, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes / 1024, if api_key.is_some() { "present" } else { "missing" }, config.api_key_env);
     // Target 3: goal -> task, graph/vector memory, agent report.
     let mut memory = Memory::load(config.memory.clone());
     let planner = memory.planner_context(goal);
@@ -711,7 +736,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         for msg in history.iter_mut() { msg.strip_images(); }
         prune_history(&mut history);
         let mut shot_hash = String::from("no-shot");
-        match capture_screenshot(m, settle, &tree) {
+        match capture_screenshot(m, settle, &tree, config) {
             Ok((sw, sh, jpeg)) => {
                 shot_hash = hash_text(&ai_http::b64(&jpeg));
                 let path = screenshot_run_dir.join(format!("step-{step:03}.jpg"));
@@ -738,7 +763,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             ai_http::ChatReply { content: action_json, reasoning: String::new(), finish_reason: "proven".into() }
         } else {
         if let Some(last) = last_llm {
-            let wait = pace_delay(last.elapsed(), min_llm_interval());
+            let wait = pace_delay(last.elapsed(), min_llm_interval(config));
             if !wait.is_zero() {
                 eprintln!("AI pacing: waiting {:.1}s before next LLM request (rate-limit budget)", wait.as_secs_f64());
                 let until = Instant::now() + wait;

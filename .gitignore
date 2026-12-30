@@ -11,3 +11,6 @@ ai-screenshots/
 /web/www/NOTICE*.txt
 /web/www/LICENSE.txt
 openjdk-classes-src.tar.gz
+
+# local AI config (copy of config.example.yaml, may name your endpoint/key env)
+config.yaml

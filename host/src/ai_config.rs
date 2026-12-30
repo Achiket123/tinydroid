@@ -1,0 +1,164 @@
+//! config.yaml: every AI knob in one file, so a run is just
+//! `tinydroid --serve 8080 --net ai "GOAL"` instead of a long flag list.
+//!
+//! Loaded before CLI parsing, so any --ai-* flag overrides the file.
+//! Path: --config FILE / --ai-config FILE, else ./config.yaml if present.
+//! A tiny YAML subset (no new dependency): `key: value` lines, optional
+//! `ai:` / `screenshot:` sections, # comments, quoted strings. Unknown
+//! keys are an error, so a typo cannot silently do nothing.
+//!
+//! The API key itself never goes in this file: `api_key_env` names the
+//! environment variable (or .env entry) that holds it.
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileConfig {
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub api_key_env: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub max_steps: Option<usize>,
+    pub settle_secs: Option<u64>,
+    /// Minimum seconds between LLM requests (rate-limit pacing).
+    pub min_interval_secs: Option<u64>,
+    /// true = no token budget to protect: pacing is disabled entirely.
+    pub unlimited_tokens: Option<bool>,
+    pub vision: Option<bool>,
+    pub consent_screenshots: Option<bool>,
+    pub memory: Option<String>,
+    pub screenshot_dir: Option<String>,
+    pub screenshot_max_dim: Option<usize>,
+    pub screenshot_quality: Option<i32>,
+    pub screenshot_max_bytes: Option<usize>,
+    pub package: Option<String>,
+    pub report: Option<String>,
+    pub save: Option<String>,
+    pub replay: Option<String>,
+}
+
+fn unquote(v: &str) -> String {
+    let v = v.trim();
+    if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
+        v[1..v.len() - 1].to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+fn strip_comment(v: &str) -> &str {
+    // A # starts a comment only outside quotes and after whitespace,
+    // so URLs with fragments and values like "a#b" survive.
+    let bytes = v.as_bytes();
+    let mut quote = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'"' | b'\'' if quote == 0 => quote = b,
+            b if b == quote => quote = 0,
+            b'#' if quote == 0 && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => return v[..i].trim_end(),
+            _ => {}
+        }
+    }
+    v.trim_end()
+}
+
+fn parse_bool(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn parse(text: &str) -> Result<FileConfig, String> {
+    let mut c = FileConfig::default();
+    let mut section = String::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line_no = n + 1;
+        let line = strip_comment(raw);
+        if line.trim().is_empty() || line.trim() == "---" { continue; }
+        let indent = line.len() - line.trim_start().len();
+        let Some((key, value)) = line.trim().split_once(':') else {
+            return Err(format!("line {line_no}: expected `key: value`, got {:?}", line.trim()));
+        };
+        let key = key.trim().to_ascii_lowercase().replace('-', "_");
+        let value = value.trim();
+        if value.is_empty() && indent == 0 {
+            // Section header: ai: / screenshot: (keys below may be nested).
+            section = key;
+            continue;
+        }
+        if indent == 0 { section.clear(); }
+        // Nested screenshot keys get the screenshot_ prefix; ai: is transparent.
+        let key = if section == "screenshot" && !key.starts_with("screenshot_") {
+            format!("screenshot_{key}")
+        } else { key };
+        let bad = |what: &str| format!("line {line_no}: {key} must be {what}, got {value:?}");
+        let s = || unquote(value);
+        let u = |c: &mut Option<u64>| -> Result<(), String> { *c = Some(value.parse().map_err(|_| bad("a whole number"))?); Ok(()) };
+        let z = |c: &mut Option<usize>| -> Result<(), String> { *c = Some(value.parse().map_err(|_| bad("a whole number"))?); Ok(()) };
+        let b = |c: &mut Option<bool>| -> Result<(), String> { *c = Some(parse_bool(value).ok_or_else(|| bad("true or false"))?); Ok(()) };
+        match key.as_str() {
+            "endpoint" | "ai_endpoint" | "base_url" | "url" => c.endpoint = Some(s()),
+            "model" | "ai_model" => c.model = Some(s()),
+            "api_key_env" | "key_env" | "ai_api_key_env" => c.api_key_env = Some(s()),
+            "timeout" | "timeout_secs" | "ai_timeout" => u(&mut c.timeout_secs)?,
+            "max_steps" | "ai_max_steps" => z(&mut c.max_steps)?,
+            "settle" | "settle_secs" | "ai_settle_secs" => u(&mut c.settle_secs)?,
+            "min_interval_secs" | "pacing_secs" | "pacing" | "rate_limit_secs" | "ai_min_interval_secs" => u(&mut c.min_interval_secs)?,
+            "unlimited_tokens" | "infinite_tokens" | "unlimited" => b(&mut c.unlimited_tokens)?,
+            "vision" | "ai_vision" => b(&mut c.vision)?,
+            "consent_screenshots" | "consent_remote_screenshots" | "ai_consent_screenshots" => b(&mut c.consent_screenshots)?,
+            "memory" | "ai_memory" => c.memory = Some(s()),
+            "screenshot_dir" | "ai_screenshot_dir" => c.screenshot_dir = Some(s()),
+            "screenshot_max_dim" | "screenshot_size" | "screenshot_max_dimension" => z(&mut c.screenshot_max_dim)?,
+            "screenshot_quality" => c.screenshot_quality = Some(value.parse().map_err(|_| bad("a whole number"))?),
+            "screenshot_max_bytes" | "screenshot_max_kb" => {
+                let v: usize = value.parse().map_err(|_| bad("a whole number"))?;
+                c.screenshot_max_bytes = Some(if key.ends_with("_kb") { v * 1024 } else { v });
+            }
+            "package" | "ai_package" => c.package = Some(s()),
+            "report" | "ai_report" => c.report = Some(s()),
+            "save" | "ai_save" => c.save = Some(s()),
+            "replay" | "ai_replay" => c.replay = Some(s()),
+            _ => return Err(format!("line {line_no}: unknown key {key:?} (see config.example.yaml)")),
+        }
+    }
+    Ok(c)
+}
+
+/// Explicit --config path must exist; the default ./config.yaml is optional.
+pub fn load(explicit: Option<&str>) -> Result<Option<(String, FileConfig)>, String> {
+    let path = explicit.unwrap_or("config.yaml");
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some((path.to_string(), parse(&text).map_err(|e| format!("{path}: {e}"))?))),
+        Err(e) if explicit.is_none() && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read config {path}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_flat_and_nested_config() {
+        let c = parse("endpoint: https://api.groq.com/openai/v1/chat/completions # groq\nmodel: \"qwen/qwen3.8-27b\"\napi_key_env: GROQ_API_KEY\nunlimited_tokens: true\nvision: yes\nconsent_screenshots: true\nmemory: memory.jsonl\nscreenshot:\n  max_dim: 720\n  quality: 60\n  max_kb: 64\nai:\n  max_steps: 60\n  settle_secs: 2\n").unwrap();
+        assert_eq!(c.endpoint.as_deref(), Some("https://api.groq.com/openai/v1/chat/completions"));
+        assert_eq!(c.model.as_deref(), Some("qwen/qwen3.8-27b"));
+        assert_eq!(c.api_key_env.as_deref(), Some("GROQ_API_KEY"));
+        assert_eq!(c.unlimited_tokens, Some(true));
+        assert_eq!(c.vision, Some(true));
+        assert_eq!(c.screenshot_max_dim, Some(720));
+        assert_eq!(c.screenshot_quality, Some(60));
+        assert_eq!(c.screenshot_max_bytes, Some(64 * 1024));
+        assert_eq!(c.max_steps, Some(60));
+        assert_eq!(c.settle_secs, Some(2));
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_bad_values() {
+        assert!(parse("modle: x\n").is_err());
+        assert!(parse("vision: maybe\n").is_err());
+        assert!(parse("max_steps: many\n").is_err());
+        assert!(parse("just words\n").is_err());
+    }
+}

@@ -1,0 +1,39 @@
+# TinyDroid AI testing config.
+# Copy to config.yaml next to where you run tinydroid.exe, edit, then:
+#   .\tinydroid.exe --serve 8080 --net ai "Open the Contacts manager App and test the CRUD operations"
+# ./config.yaml is loaded automatically (--config FILE for another path).
+# Every --ai-* CLI flag overrides the value here.
+# The API key itself never goes in this file: api_key_env names the
+# environment variable (or .env entry) that holds it.
+
+endpoint: https://api.groq.com/openai/v1/chat/completions
+model: qwen/qwen3.8-27b
+api_key_env: TINYDROID_AI_KEY
+
+# Rate limits: pacing_secs is the minimum gap between LLM requests.
+# If your provider gives you unlimited tokens, set unlimited_tokens: true
+# and pacing is disabled entirely (no waiting between steps).
+unlimited_tokens: false
+pacing_secs: 12
+
+timeout_secs: 600
+max_steps: 40
+settle_secs: 4
+
+vision: true
+consent_screenshots: true
+memory: memory.jsonl
+screenshot_dir: image/ss
+
+# Screenshot sent to the model. Defaults are small for free-tier token
+# budgets; with unlimited tokens you can raise these for sharper screens.
+screenshot:
+  max_dim: 480
+  quality: 35
+  max_kb: 12
+
+# Optional:
+# package: com.example.contacts_manager
+# report: ai-report.json
+# save: replay.jsonl
+# replay: replay.jsonl
