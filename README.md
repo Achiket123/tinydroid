@@ -75,8 +75,16 @@ Each run writes `runs/explore-<timestamp>-<app>/` with `graph.json`,
 `manifest.json`, `events.jsonl`, `replay.jsonl`, `report.html`, node
 screenshots under `nodes/` and before/after frames under `edges/`. Limits
 and safety live in the `explore:` section of `config.yaml` or the
-`--explore-*` flags (defaults: depth 4, nodes 50, actions 200, timeout
-600s, launch timeout 30s). With `--ai-package`, exploration waits for the
+`--explore-*` flags (defaults: depth 4, nodes 30, actions 60, timeout
+300s, launch timeout 30s, loading timeout 20s, no-new-template limit 12,
+scroll limit 2 per template, 3 representative rows). Exploration waits out
+generic Loading/Please wait/Fetching/Syncing screens before root or edge
+discovery, filters title/header/loading OCR text out of tap edges, opens
+search fields safely without typing, prioritises NEW/Add/Search/actions
+over generic OCR rows and scroll, and stops with an explicit
+`stop_reason` (`frontier_empty`, `saturated`, `no_new_node_streak`, caps,
+timeout, `loading_timeout`, or `recovery_exhausted`) in the log, graph,
+manifest and report. With `--ai-package`, exploration waits for the
 target app's foreground activity to draw a meaningful frame and never roots
 the graph on the launcher; clock/date/RAM/cache text is masked out of screen
 identity, and recovery is bounded. The serve panel shows live

@@ -210,9 +210,12 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --explore-output DIR / --explore-safe-mode / --no-explore-safe-mode
   --explore-allow-destructive / --explore-allow-external / --no-explore-scroll
   --explore-launch-timeout SECS / --ai-launch-timeout SECS
-                   wait for the launched app foreground + first meaningful frame (default 30)
-                   exploration limits/safety (defaults: depth 4, nodes 50, actions 200, timeout 600,
-                   safe mode on: destructive/caution/external/needs-input edges recorded, not tapped)
+  --explore-loading-timeout SECS (default 20) / --explore-no-new-node-limit N (default 12)
+  --explore-max-scroll-per-template N (default 2) / --explore-representative-rows N (default 3)
+                   explore defaults: depth 4, nodes 30, actions 60, timeout 300s; stops on
+                   frontier_empty/saturated/no_new_node_streak/caps/timeout/loading_timeout;
+                   safe mode on: destructive/caution/external/needs-input edges recorded, not tapped.
+                   --explore-launch-timeout waits for launched app foreground + first meaningful frame
   --ai-endpoint URL OpenAI-compatible endpoint; Groq: https://api.groq.com/openai/v1/chat/completions
   --ai-model NAME  model name sent to the endpoint (default local; required by Groq)
   --ai-max-steps N maximum AI actions (default 40)
@@ -375,6 +378,10 @@ fn main() {
             if let Some(v) = c.explore_allow_external { o.explore.allow_external = v; }
             if let Some(v) = c.explore_scroll_edges { o.explore.scroll_edges = v; }
             if let Some(v) = c.explore_launch_timeout_secs { o.explore.launch_timeout_secs = v.clamp(5, 180); }
+            if let Some(v) = c.explore_loading_timeout_secs { o.explore.loading_timeout_secs = v.clamp(1, 180); }
+            if let Some(v) = c.explore_no_new_node_limit { o.explore.no_new_node_limit = v.clamp(1, 500); }
+            if let Some(v) = c.explore_max_scroll_per_template { o.explore.max_scroll_per_template = v.min(20); }
+            if let Some(v) = c.explore_representative_rows { o.explore.representative_rows = v.clamp(1, 20); }
             if let Some(v) = c.launch_timeout_secs { o.ai_launch_timeout_secs = v.clamp(5, 180); o.explore.launch_timeout_secs = v.clamp(5, 180); }
             if c.package.is_some() { o.ai_package = c.package; }
             if c.report.is_some() { o.ai_report = c.report; }
@@ -458,9 +465,9 @@ fn main() {
             "--ai-ocr-language" | "--ai-ocr-lang" => o.ai_ocr_language = v,
             "--ai-ocr-timeout-ms" => o.ai_ocr_timeout_ms = v.parse().unwrap_or(5000).clamp(250, 30_000),
             "--explore-max-depth" | "--ai-explore-max-depth" => o.explore.max_depth = v.parse().unwrap_or(4),
-            "--explore-max-nodes" | "--ai-explore-max-nodes" => o.explore.max_nodes = v.parse().unwrap_or(50),
-            "--explore-max-actions" | "--explore-max-edges" | "--ai-explore-max-actions" => o.explore.max_actions = v.parse().unwrap_or(200),
-            "--explore-timeout" | "--ai-explore-timeout" => o.explore.timeout_secs = v.parse().unwrap_or(600),
+            "--explore-max-nodes" | "--ai-explore-max-nodes" => o.explore.max_nodes = v.parse().unwrap_or(30),
+            "--explore-max-actions" | "--explore-max-edges" | "--ai-explore-max-actions" => o.explore.max_actions = v.parse().unwrap_or(60),
+            "--explore-timeout" | "--ai-explore-timeout" => o.explore.timeout_secs = v.parse().unwrap_or(300),
             "--explore-output" | "--explore-output-dir" | "--ai-explore-output" => o.explore.output_dir = v,
             "--explore-safe-mode" => { o.explore.safe_mode = true; i -= 1; }
             "--no-explore-safe-mode" => { o.explore.safe_mode = false; i -= 1; }
@@ -469,6 +476,10 @@ fn main() {
             "--explore-scroll" => { o.explore.scroll_edges = true; i -= 1; }
             "--no-explore-scroll" => { o.explore.scroll_edges = false; i -= 1; }
             "--explore-launch-timeout" | "--ai-explore-launch-timeout" => o.explore.launch_timeout_secs = v.parse().unwrap_or(30).clamp(5, 180),
+            "--explore-loading-timeout" | "--ai-explore-loading-timeout" => o.explore.loading_timeout_secs = v.parse().unwrap_or(20).clamp(1, 180),
+            "--explore-no-new-node-limit" | "--ai-explore-no-new-node-limit" => o.explore.no_new_node_limit = v.parse().unwrap_or(12).clamp(1, 500),
+            "--explore-max-scroll-per-template" | "--ai-explore-max-scroll-per-template" => o.explore.max_scroll_per_template = v.parse().unwrap_or(2).min(20),
+            "--explore-representative-rows" | "--explore-row-limit" | "--ai-explore-representative-rows" => o.explore.representative_rows = v.parse().unwrap_or(3).clamp(1, 20),
             "--ai-launch-timeout" | "--launch-timeout" => { o.ai_launch_timeout_secs = v.parse().unwrap_or(30).clamp(5, 180); o.explore.launch_timeout_secs = o.ai_launch_timeout_secs; }
             "--ai-explore" => { ai_command = true; o.script = format!("explore {}", if v.is_empty() || v.starts_with("--") { i -= 1; "app".to_string() } else { v }); }
             "--sys" => o.sys = v,

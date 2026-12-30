@@ -61,15 +61,22 @@ ocr:
 # report.html, events.jsonl, replay.jsonl and node/edge frames.
 explore:
   max_depth: 4
-  max_nodes: 50
-  max_actions: 200
-  timeout_secs: 600
+  max_nodes: 30
+  max_actions: 60
+  timeout_secs: 300
   output_dir: runs
   safe_mode: true
   allow_destructive: false
   allow_external: false
   scroll_edges: true
   launch_timeout_secs: 30
+  # Wait out Loading/Please wait/Fetching/Syncing screens before root or
+  # edge discovery; persistent loading ends as stop_reason=loading_timeout.
+  loading_timeout_secs: 20
+  # Stop after this many actions with no new screen template.
+  no_new_node_limit: 12
+  max_scroll_per_template: 2
+  representative_rows: 3
 
 vision: true
 consent_screenshots: true

@@ -1,5 +1,5 @@
 use crate::ai_agent::{Assertion, Memory, Report as AgentReport, StepRecord, Task, hash_text};
-use crate::ai_explore::{self, EdgeRecord, EdgeStatus, ExploreSettings, Graph, NodeRecord, Safety};
+use crate::ai_explore::{self, EdgeRecord, EdgeStatus, ExploreSettings, Graph, NodeRecord, Safety, StopReason};
 use crate::ai_http;
 use crate::ai_ocr::{self, OcrError, OcrMode, OcrResult};
 use tinydroid_core::machine::Machine;
@@ -1763,6 +1763,8 @@ struct ScreenObs {
     foreground: String,
     launcher: bool,
     meaningful: bool,
+    loading: bool,
+    loading_timed_out: bool,
     captured: CapturedScreen,
 }
 impl ScreenObs {
@@ -1860,7 +1862,7 @@ impl Explorer {
             (f.len() == 8 && !f[7].trim().is_empty() && f[7].trim() != "[redacted]").then(|| f[7].trim().to_string())
         }).collect();
         let title = ai_explore::title_guess(&tree_labels, ocr.as_ref(), &self.graph.label);
-        let candidates = ai_explore::discover_edges(&tree, ocr.as_ref(), captured.width, captured.height, &self.settings);
+        let candidates = ai_explore::discover_edges(&tree, ocr.as_ref(), captured.width, captured.height, &self.settings, &title);
         let labels: Vec<String> = candidates.iter().map(|c| c.label.clone()).collect();
         let tree_empty = tree.trim().is_empty();
         let template_key = ai_explore::template_key(&title, &labels, tree_empty);
@@ -1870,7 +1872,8 @@ impl Explorer {
         let launcher = sig.home || ai_explore::launcher_like(&all_text, &foreground);
         let meaningful = captured.meaningful
             && (!ai_explore::meaningful_text(&all_text).is_empty() || !labels.is_empty() || !tree_empty);
-        eprintln!("AI explore capture: title={title:?} tree_empty={tree_empty} ocr={} fingerprint={} template={} launcher={launcher} meaningful={meaningful} frame_seq={} {}",
+        let loading = ai_explore::loading_like(&all_text);
+        eprintln!("AI explore capture: title={title:?} tree_empty={tree_empty} ocr={} fingerprint={} template={} launcher={launcher} meaningful={meaningful} loading={loading} labels={labels:?} frame_seq={} {}",
             ocr.as_ref().map(|o| format!("ok:{}", &o.hash[..8.min(o.hash.len())])).unwrap_or_else(|| "off".into()),
             &fingerprint[..12.min(fingerprint.len())],
             &template_key[..12.min(template_key.len())],
@@ -1880,8 +1883,39 @@ impl Explorer {
             tree_text: tree_fp.normalized_text.chars().take(600).collect(),
             ocr_text: ocr.as_ref().map(|o| o.normalized.chars().take(600).collect()).unwrap_or_default(),
             tree, ocr, fingerprint, template_key, labels, title,
-            foreground, launcher, meaningful, captured,
+            foreground, launcher, meaningful, loading, loading_timed_out: false, captured,
         })
+    }
+    /// Wait out generic loading states before root/edge discovery.
+    /// Returns the first non-loading screen, or the last loading screen
+    /// flagged loading_timed_out after loading_timeout_secs.
+    fn capture_settled_loading(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config, controls: &Controls, mut obs: ScreenObs, why: &str) -> Result<ScreenObs, String> {
+        if !obs.loading { return Ok(obs); }
+        let timeout = self.settings.loading_timeout_secs.max(1);
+        let started = Instant::now();
+        let mut last_log = u64::MAX;
+        loop {
+            let elapsed = started.elapsed().as_secs();
+            if elapsed != last_log {
+                last_log = elapsed;
+                eprintln!("AI explore: waiting loading ({why}) title={:?} {elapsed}s/{timeout}s labels={:?}", obs.title, obs.labels);
+                self.event(controls, "loading", &format!("waiting loading ({why}) title={:?} {elapsed}s/{timeout}s", obs.title));
+            }
+            if started.elapsed() >= Duration::from_secs(timeout) {
+                obs.loading_timed_out = true;
+                eprintln!("AI explore: loading_timeout ({why}) after {timeout}s title={:?} labels={:?}", obs.title, obs.labels);
+                self.event(controls, "loading_timeout", &format!("loading_timeout ({why}) after {timeout}s title={:?}", obs.title));
+                self.memory.record("bug", &format!("explore loading_timeout ({why}) title={:?}", obs.title));
+                return Ok(obs);
+            }
+            settle(m, 800, false);
+            obs = self.capture(m, settle, view_buffer, config)?;
+            if !obs.loading {
+                eprintln!("AI explore: loading finished ({why}) after {:.1}s title={:?} labels={:?}", started.elapsed().as_secs_f64(), obs.title, obs.labels);
+                self.event(controls, "loading", &format!("loading finished ({why}) title={:?} labels={:?}", obs.title, obs.labels));
+                return Ok(obs);
+            }
+        }
     }
     /// Dedupe by masked fingerprint, then template + label similarity.
     fn ensure_node(&mut self, obs: &ScreenObs, depth: usize, external: bool, controls: &Controls) -> (String, bool) {
@@ -1890,6 +1924,7 @@ impl Explorer {
                 node.visit_count += 1;
                 if depth < node.depth { node.depth = depth; }
                 if node.labels.is_empty() { node.labels = obs.labels.join("|"); }
+                if obs.loading_timed_out { node.loading_timeout = true; node.edges_discovered = true; }
             }
             return (existing, false);
         }
@@ -1910,8 +1945,9 @@ impl Explorer {
             ocr_text: obs.ocr_text.clone(),
             first_seen_step: self.graph.actions,
             visit_count: 1,
-            edges_discovered: false,
+            edges_discovered: obs.loading_timed_out,
             external,
+            loading_timeout: obs.loading_timed_out,
             labels: obs.labels.join("|"),
         };
         self.memory.record_explore_node(&self.dir.to_string_lossy(), &node.id, &node.fingerprint, &node.template_key, &node.title, node.depth, &screenshot);
@@ -1921,11 +1957,17 @@ impl Explorer {
         (id, true)
     }
     fn discover(&mut self, node_id: &str, obs: &ScreenObs, controls: &Controls) {
-        if self.graph.node(node_id).is_none_or(|n| n.edges_discovered || n.external) { return; }
+        if obs.loading || obs.loading_timed_out || self.graph.node(node_id).is_none_or(|n| n.edges_discovered || n.external || n.loading_timeout) { return; }
         let depth = self.graph.node(node_id).map(|n| n.depth).unwrap_or(0);
-        let candidates = ai_explore::discover_edges(&obs.tree, obs.ocr.as_ref(), obs.captured.width, obs.captured.height, &self.settings);
+        let candidates = ai_explore::discover_edges(&obs.tree, obs.ocr.as_ref(), obs.captured.width, obs.captured.height, &self.settings, &obs.title);
         let mut added = 0usize;
+        let template_key = self.graph.node(node_id).map(|n| n.template_key.clone()).unwrap_or_default();
+        let mut scroll_seen = self.graph.scroll_discovered_for_template(&template_key);
         for cand in candidates {
+            if cand.source == "scroll" {
+                if scroll_seen >= self.settings.max_scroll_per_template { continue; }
+                scroll_seen += 1;
+            }
             // Same screen rediscovered after resume: do not duplicate edges.
             let duplicate = self.graph.edges.iter().any(|e| {
                 e.from == node_id
@@ -1974,7 +2016,7 @@ impl Explorer {
         // label on the current screen and use its fresh centre.
         let Some(edge) = self.graph.edge(edge_id).cloned() else { return };
         if edge.source == "scroll" { return; }
-        let candidates = ai_explore::discover_edges(&obs.tree, obs.ocr.as_ref(), obs.captured.width, obs.captured.height, &self.settings);
+        let candidates = ai_explore::discover_edges(&obs.tree, obs.ocr.as_ref(), obs.captured.width, obs.captured.height, &self.settings, &obs.title);
         let (ex, ey) = edge.selector.bounds.center();
         let best = candidates.iter()
             .filter(|c| ai_ocr::normalize_text(&c.label) == ai_ocr::normalize_text(&edge.label))
@@ -2007,7 +2049,8 @@ impl Explorer {
             self.refresh_selector(edge_id, &last);
             let action = self.graph.edge(edge_id).map(|e| e.action_json.clone()).unwrap_or(edge.action_json);
             if self.run_action(m, settle, &action).is_err() { return Ok((false, last)); }
-            last = self.capture(m, settle, view_buffer, config)?;
+            let captured = self.capture(m, settle, view_buffer, config)?;
+            last = self.capture_settled_loading(m, settle, view_buffer, config, controls, captured, "navigate")?;
             match last.match_id(&self.graph) {
                 Some(id) => {
                     self.graph.current_node = id.clone();
@@ -2053,10 +2096,13 @@ impl Explorer {
             if foreground_target || package.is_empty() || elapsed >= 6 {
                 let remaining = timeout.saturating_sub(elapsed).max(5);
                 match self.capture_timeout(m, settle, view_buffer, config, remaining.min(15)) {
-                    Ok(obs) => {
+                    Ok(mut obs) => {
                         if obs.is_target(&package) {
-                            eprintln!("AI explore: target screen accepted title={:?} foreground={:?} frame_seq={}", obs.title, obs.foreground, obs.captured.frame_seq);
-                            return Ok(Some(obs));
+                            obs = self.capture_settled_loading(m, settle, view_buffer, config, controls, obs, why)?;
+                            if obs.is_target(&package) {
+                                eprintln!("AI explore: target screen accepted title={:?} foreground={:?} loading_timed_out={} labels={:?} frame_seq={}", obs.title, obs.foreground, obs.loading_timed_out, obs.labels, obs.captured.frame_seq);
+                                return Ok(Some(obs));
+                            }
                         }
                         eprintln!("AI explore: root rejected title={:?} launcher={} meaningful={} foreground={:?} (not the target app screen; waiting/retrying)", obs.title, obs.launcher, obs.meaningful, obs.foreground);
                         self.event(controls, "launch", &format!("rejected {:?} launcher={} meaningful={} foreground={:?}", obs.title, obs.launcher, obs.meaningful, obs.foreground));
@@ -2166,6 +2212,7 @@ impl Explorer {
         let Some(edge) = self.graph.edge(&edge_id).cloned() else { self.graph.pending_edge.clear(); return };
         let source = self.graph.node(&edge.from).cloned();
         let source_depth = source.as_ref().map(|n| n.depth).unwrap_or(0);
+        let templates_before = self.graph.templates();
         let after_rel = format!("edges/{edge_id}-after.jpg");
         self.save_frame(obs, &after_rel);
         let text = obs.all_text();
@@ -2178,7 +2225,13 @@ impl Explorer {
                 && ai_explore::label_similarity(&n.labels, &obs.labels) >= 0.5);
         let external_seen = !same && (ai_explore::foreground_is_other(&obs.foreground, &package)
             || (obs.launcher && source.as_ref().is_some_and(|n| !ai_explore::launcher_like(&format!("{} {}", n.tree_text, n.ocr_text), &n.activity))));
-        let (status, result, to_node) = if crash.is_some() || ai_explore::crash_like(&text) {
+        let (status, result, to_node) = if obs.loading_timed_out {
+            let (id, _) = self.ensure_node(obs, source_depth + 1, false, controls);
+            if let Some(node) = self.graph.node_mut(&id) { node.edges_discovered = true; node.loading_timeout = true; }
+            self.graph.stop_reason = StopReason::LoadingTimeout.as_str().into();
+            self.memory.record("bug", &format!("explore loading_timeout after {:?} on {}: {:?}", edge.label, edge.from, obs.title));
+            (EdgeStatus::Explored, format!("loading_timeout: {}", obs.title), Some(id))
+        } else if crash.is_some() || ai_explore::crash_like(&text) {
             let (id, _) = self.ensure_node(obs, source_depth + 1, false, controls);
             if let Some(node) = self.graph.node_mut(&id) { node.edges_discovered = true; }
             self.memory.record("bug", &format!("explore crash after {:?} on {}: {}", edge.label, edge.from, crash.clone().unwrap_or_else(|| obs.title.clone())));
@@ -2217,6 +2270,23 @@ impl Explorer {
         }
         self.graph.pending_edge.clear();
         self.graph.current_node = to_node.clone().unwrap_or_default();
+        let dest_template = to_node.as_ref()
+            .and_then(|id| self.graph.node(id).map(|n| n.template_key.clone()))
+            .unwrap_or_else(|| obs.template_key.clone());
+        let new_template = status == EdgeStatus::Explored
+            && !obs.loading_timed_out
+            && !templates_before.contains(&dest_template);
+        if new_template {
+            self.graph.no_new_node_streak = 0;
+        } else {
+            self.graph.no_new_node_streak += 1;
+        }
+        if status == EdgeStatus::NoOp {
+            let suppressed = self.graph.suppress_similar_noop(&edge_id);
+            if suppressed > 0 {
+                eprintln!("AI explore: suppressed {suppressed} similar no-op edge(s) after {edge_id} {:?}", edge.label);
+            }
+        }
         if status == EdgeStatus::Explored {
             self.graph.replay.push(format!(
                 "{{\"edge\":{},\"label\":{},\"from\":{},\"to\":{},\"action\":{}}}",
@@ -2279,9 +2349,11 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
     std::env::set_var("TINYDROID_EXPLORE_STATE", dir.join("state.txt"));
     ex.persist();
     ex.event(&controls, "start", &format!(
-        "exploring {:?} package={:?} max_depth={} max_nodes={} max_actions={} safe_mode={} output={}",
+        "exploring {:?} package={:?} max_depth={} max_nodes={} max_actions={} timeout={}s loading_timeout={}s no_new_node_limit={} max_scroll_per_template={} representative_rows={} safe_mode={} output={}",
         label, ex.graph.package, settings.max_depth, settings.max_nodes,
-        settings.max_actions, settings.safe_mode, dir.display()));
+        settings.max_actions, settings.timeout_secs, settings.loading_timeout_secs,
+        settings.no_new_node_limit, settings.max_scroll_per_template,
+        settings.representative_rows, settings.safe_mode, dir.display()));
     ex.persist();
 
     // Discard a poisoned old graph whose root is the launcher while a
@@ -2299,6 +2371,9 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
                 ex.graph.current_node.clear();
                 ex.graph.pending_edge.clear();
                 ex.graph.actions = 0;
+                ex.graph.no_new_node_streak = 0;
+                ex.graph.recovery_failures = 0;
+                ex.graph.stop_reason.clear();
                 ex.graph.root_pending = true;
             }
         }
@@ -2314,6 +2389,7 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
                 Some(obs) => obs,
                 None => {
                     ex.graph.finished = true;
+                    ex.graph.stop_reason = StopReason::Timeout.as_str().into();
                     ex.graph.summary = format!("explore launch failed: {package} never became the foreground meaningful screen within {}s; launcher was not explored. report {}/report.html", settings.launch_timeout_secs, dir.display());
                     let summary = ex.graph.summary.clone();
                     ex.event(&controls, "done", &summary);
@@ -2324,7 +2400,7 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
         } else {
             let mut root = ex.capture(m, settle, &view_buffer, config)?;
             if root.launcher {
-                let candidates = ai_explore::discover_edges(&root.tree, root.ocr.as_ref(), root.captured.width, root.captured.height, &settings);
+                let candidates = ai_explore::discover_edges(&root.tree, root.ocr.as_ref(), root.captured.width, root.captured.height, &settings, &root.title);
                 let wanted = ai_ocr::normalize_text(label);
                 let icon = candidates.iter().find(|c| {
                     let cand = ai_ocr::normalize_text(&c.label);
@@ -2349,7 +2425,7 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
                     }
                 }
             }
-            root
+            ex.capture_settled_loading(m, settle, &view_buffer, config, &controls, root, "root")?
         };
         ex.graph.root_pending = false;
         ex.graph.pending_edge.clear();
@@ -2357,7 +2433,10 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
             let seen = ai_explore::package_of(&root.foreground);
             if !seen.is_empty() { ex.graph.package = seen; }
         }
-        eprintln!("AI explore: root accepted title={:?} foreground={:?} labels={:?}", root.title, root.foreground, root.labels);
+        if root.loading_timed_out {
+            ex.graph.stop_reason = StopReason::LoadingTimeout.as_str().into();
+        }
+        eprintln!("AI explore: root accepted title={:?} foreground={:?} loading_timed_out={} labels={:?}", root.title, root.foreground, root.loading_timed_out, root.labels);
         ex.event(&controls, "launch", &format!("root accepted {:?} foreground={:?}", root.title, root.foreground));
         let (root_id, _) = ex.ensure_node(&root, 0, false, &controls);
         ex.graph.current_node = root_id.clone();
@@ -2379,12 +2458,14 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
         obs = Some(current);
         ex.persist();
     } else if !ex.graph.pending_edge.is_empty() && !ex.graph.pending_edge.starts_with("__") {
-        let after = ex.capture_timeout(m, settle, &view_buffer, config, settings.launch_timeout_secs)?;
+        let captured = ex.capture_timeout(m, settle, &view_buffer, config, settings.launch_timeout_secs)?;
+        let after = ex.capture_settled_loading(m, settle, &view_buffer, config, &controls, captured, "resume destination")?;
         ex.complete_pending(&after, config, &controls);
         obs = Some(after);
     } else {
         ex.graph.pending_edge.clear();
-        let current = ex.capture(m, settle, &view_buffer, config)?;
+        let captured = ex.capture(m, settle, &view_buffer, config)?;
+        let current = ex.capture_settled_loading(m, settle, &view_buffer, config, &controls, captured, "resume")?;
         if let Some(id) = current.match_id(&ex.graph) {
             ex.graph.current_node = id;
         }
@@ -2394,32 +2475,56 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
     let deadline = ex.started + Duration::from_secs(settings.timeout_secs);
     loop {
         if controls.stop.load(Ordering::Relaxed) {
-            ex.event(&controls, "stop", "stopped from panel");
+            ex.graph.stop_reason = StopReason::StoppedPanel.as_str().into();
+            ex.event(&controls, "stop", "stop_reason=stopped_panel");
             break;
         }
         while controls.pause.load(Ordering::Relaxed) && !controls.stop.load(Ordering::Relaxed) {
             settle(m, 250, false);
         }
         if Instant::now() >= deadline {
-            ex.event(&controls, "timeout", &format!("timeout {}s reached", settings.timeout_secs));
+            ex.graph.stop_reason = StopReason::Timeout.as_str().into();
+            ex.event(&controls, "timeout", &format!("stop_reason=timeout timeout {}s reached", settings.timeout_secs));
             break;
         }
         if ex.graph.actions >= settings.max_actions {
-            ex.event(&controls, "cap", &format!("max_actions {} reached", settings.max_actions));
+            ex.graph.stop_reason = StopReason::MaxActions.as_str().into();
+            ex.event(&controls, "cap", &format!("stop_reason=max_actions max_actions {} reached", settings.max_actions));
             break;
         }
         // Discover edges on the current screen before choosing the next one
         // (DFS: the newest screen's buttons go first).
         let current_id = ex.graph.current_node.clone();
         if !current_id.is_empty() && ex.graph.node(&current_id).is_some_and(|n| !n.edges_discovered && !n.external) {
-            let current = match obs.take() {
+            let captured = match obs.take() {
                 Some(o) if o.match_id(&ex.graph).as_deref() == Some(current_id.as_str()) => o,
                 _ => ex.capture(m, settle, &view_buffer, config)?,
             };
+            let current = ex.capture_settled_loading(m, settle, &view_buffer, config, &controls, captured, "before edge discovery")?;
+            if current.loading_timed_out {
+                if let Some(node) = ex.graph.node_mut(&current_id) {
+                    node.loading_timeout = true;
+                    node.edges_discovered = true;
+                }
+                ex.graph.stop_reason = StopReason::LoadingTimeout.as_str().into();
+            }
             ex.discover(&current_id, &current, &controls);
             obs = Some(current);
         }
-        let Some(edge_id) = ex.graph.next_edge(&settings) else { break };
+        if ex.graph.next_edge(&settings).is_some() && ex.graph.nodes.len() >= settings.max_nodes {
+            ex.graph.stop_reason = StopReason::MaxNodes.as_str().into();
+            ex.event(&controls, "cap", &format!("stop_reason=max_nodes max_nodes {} reached", settings.max_nodes));
+            break;
+        }
+        if let Some(reason) = ex.graph.stop_decision(&settings) {
+            ex.graph.stop_reason = reason.as_str().into();
+            ex.event(&controls, "stop", &format!("stop_reason={} {}", reason.as_str(), ex.graph.coverage().summary()));
+            break;
+        }
+        let Some(edge_id) = ex.graph.next_edge(&settings) else {
+            ex.graph.stop_reason = StopReason::FrontierEmpty.as_str().into();
+            break;
+        };
         let edge = ex.graph.edge(&edge_id).cloned().unwrap();
         // Get back to the edge's source screen first.
         let at_source = ex.graph.current_node == edge.from
@@ -2432,7 +2537,9 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
                         e.status = EdgeStatus::Blocked;
                         e.result = "blocked: recovery_failed, could not return to source screen".into();
                     }
-                    ex.event(&controls, "recovery", &format!("could not return to {} for {edge_id} {:?}; edge blocked", edge.from, edge.label));
+                    ex.graph.recovery_failures += 1;
+                    ex.graph.no_new_node_streak += 1;
+                    ex.event(&controls, "recovery", &format!("could not return to {} for {edge_id} {:?}; edge blocked recovery_failures={}", edge.from, edge.label, ex.graph.recovery_failures));
                     ex.persist();
                     continue;
                 }
@@ -2458,16 +2565,31 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
             edge.label, edge.source, edge.safety.as_str(), edge.from, edge.action_json));
         ex.persist();
         ex.run_action(m, settle, &edge.action_json)?;
-        let after = ex.capture(m, settle, &view_buffer, config)?;
+        let captured = ex.capture(m, settle, &view_buffer, config)?;
+        let after = ex.capture_settled_loading(m, settle, &view_buffer, config, &controls, captured, "destination")?;
         ex.complete_pending(&after, config, &controls);
+        let cov = ex.graph.coverage();
+        let budget_left = settings.max_actions.saturating_sub(ex.graph.actions);
+        eprintln!("AI explore progress: actions={}/{} nodes={} templates={} edges={} explored={} unexplored={} no_new_streak={}/{} budget_left={} stop_reason={}",
+            ex.graph.actions, settings.max_actions, cov.nodes, cov.templates, cov.edges,
+            cov.explored, cov.unexplored, ex.graph.no_new_node_streak,
+            settings.no_new_node_limit, budget_left,
+            if ex.graph.stop_reason.is_empty() { "running" } else { &ex.graph.stop_reason });
+        ex.event(&controls, "progress", &format!("actions={}/{} templates={} explored={} unexplored={} no_new_streak={}/{} budget_left={}",
+            ex.graph.actions, settings.max_actions, cov.templates, cov.explored,
+            cov.unexplored, ex.graph.no_new_node_streak, settings.no_new_node_limit, budget_left));
         obs = Some(after);
     }
 
+    if ex.graph.stop_reason.is_empty() {
+        ex.graph.stop_reason = ex.graph.stop_decision(&settings)
+            .unwrap_or(StopReason::FrontierEmpty).as_str().into();
+    }
     ex.graph.finished = true;
     let cov = ex.graph.coverage();
     ex.graph.summary = format!(
-        "explored {:?}: {} | report {}/report.html graph {}/graph.json",
-        label, cov.summary(), dir.display(), dir.display());
+        "explored {:?}: stop_reason={} {} | report {}/report.html graph {}/graph.json",
+        label, ex.graph.stop_reason, cov.summary(), dir.display(), dir.display());
     let summary = ex.graph.summary.clone();
     ex.event(&controls, "done", &summary);
     ex.persist();

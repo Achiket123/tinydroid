@@ -25,20 +25,28 @@ pub struct ExploreSettings {
     pub allow_external: bool,
     pub scroll_edges: bool,
     pub launch_timeout_secs: u64,
+    pub loading_timeout_secs: u64,
+    pub no_new_node_limit: usize,
+    pub max_scroll_per_template: usize,
+    pub representative_rows: usize,
 }
 impl Default for ExploreSettings {
     fn default() -> Self {
         Self {
             max_depth: 4,
-            max_nodes: 50,
-            max_actions: 200,
-            timeout_secs: 600,
+            max_nodes: 30,
+            max_actions: 60,
+            timeout_secs: 300,
             output_dir: "runs".into(),
             safe_mode: true,
             allow_destructive: false,
             allow_external: false,
             scroll_edges: true,
             launch_timeout_secs: 30,
+            loading_timeout_secs: 20,
+            no_new_node_limit: 12,
+            max_scroll_per_template: 2,
+            representative_rows: 3,
         }
     }
 }
@@ -49,6 +57,10 @@ impl ExploreSettings {
         self.max_actions = self.max_actions.clamp(1, 2000);
         self.timeout_secs = self.timeout_secs.clamp(30, 3600);
         self.launch_timeout_secs = self.launch_timeout_secs.clamp(5, 180);
+        self.loading_timeout_secs = self.loading_timeout_secs.clamp(1, 180);
+        self.no_new_node_limit = self.no_new_node_limit.clamp(1, 500);
+        self.max_scroll_per_template = self.max_scroll_per_template.min(20);
+        self.representative_rows = self.representative_rows.clamp(1, 20);
         if self.output_dir.trim().is_empty() { self.output_dir = "runs".into(); }
         self
     }
@@ -117,6 +129,51 @@ impl EdgeStatus {
     pub fn terminal(self) -> bool { self != EdgeStatus::Unexplored && self != EdgeStatus::Traversing }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    FrontierEmpty,
+    Saturated,
+    NoNewNodeStreak,
+    MaxActions,
+    MaxNodes,
+    MaxDepthOnly,
+    Timeout,
+    StoppedPanel,
+    LoadingTimeout,
+    RecoveryExhausted,
+}
+impl StopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StopReason::FrontierEmpty => "frontier_empty",
+            StopReason::Saturated => "saturated",
+            StopReason::NoNewNodeStreak => "no_new_node_streak",
+            StopReason::MaxActions => "max_actions",
+            StopReason::MaxNodes => "max_nodes",
+            StopReason::MaxDepthOnly => "max_depth_only",
+            StopReason::Timeout => "timeout",
+            StopReason::StoppedPanel => "stopped_panel",
+            StopReason::LoadingTimeout => "loading_timeout",
+            StopReason::RecoveryExhausted => "recovery_exhausted",
+        }
+    }
+    pub fn parse(s: &str) -> Option<StopReason> {
+        Some(match s {
+            "frontier_empty" => StopReason::FrontierEmpty,
+            "saturated" => StopReason::Saturated,
+            "no_new_node_streak" => StopReason::NoNewNodeStreak,
+            "max_actions" => StopReason::MaxActions,
+            "max_nodes" => StopReason::MaxNodes,
+            "max_depth_only" => StopReason::MaxDepthOnly,
+            "timeout" => StopReason::Timeout,
+            "stopped_panel" => StopReason::StoppedPanel,
+            "loading_timeout" => StopReason::LoadingTimeout,
+            "recovery_exhausted" => StopReason::RecoveryExhausted,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Bounds { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }
 impl Bounds {
@@ -162,6 +219,7 @@ pub struct NodeRecord {
     pub visit_count: usize,
     pub edges_discovered: bool,
     pub external: bool,
+    pub loading_timeout: bool,
     /// Normalized candidate edge labels seen on this screen, for
     /// template/label-similarity matching when volatile pixels/text move.
     pub labels: String,
@@ -197,13 +255,18 @@ pub struct Coverage {
     pub unexplored: usize,
     pub max_depth: usize,
     pub actions: usize,
+    pub templates: usize,
+    pub no_new_node_streak: usize,
+    pub stop_reason: String,
 }
 impl Coverage {
     pub fn summary(&self) -> String {
+        let stop = if self.stop_reason.is_empty() { String::new() } else { format!(" stop_reason={}", self.stop_reason) };
         format!(
-            "nodes={} edges={} explored={} blocked={} needs_input={} no_op={} crash={} external={} unexplored={} max_depth={} actions={}",
-            self.nodes, self.edges, self.explored, self.blocked, self.needs_input,
-            self.no_op, self.crash, self.external, self.unexplored, self.max_depth, self.actions
+            "nodes={} templates={} edges={} explored={} blocked={} needs_input={} no_op={} crash={} external={} unexplored={} max_depth={} actions={} no_new_streak={}{}",
+            self.nodes, self.templates, self.edges, self.explored, self.blocked, self.needs_input,
+            self.no_op, self.crash, self.external, self.unexplored, self.max_depth, self.actions,
+            self.no_new_node_streak, stop
         )
     }
 }
@@ -224,6 +287,9 @@ pub struct Graph {
     pub started_ms: u128,
     pub finished: bool,
     pub summary: String,
+    pub stop_reason: String,
+    pub no_new_node_streak: usize,
+    pub recovery_failures: usize,
 }
 impl Graph {
     pub fn node(&self, id: &str) -> Option<&NodeRecord> { self.nodes.iter().find(|n| n.id == id) }
@@ -250,6 +316,9 @@ impl Graph {
             edges: self.edges.len(),
             actions: self.actions,
             max_depth: self.nodes.iter().map(|n| n.depth).max().unwrap_or(0),
+            templates: self.template_count(),
+            no_new_node_streak: self.no_new_node_streak,
+            stop_reason: self.stop_reason.clone(),
             ..Default::default()
         };
         for e in &self.edges {
@@ -265,20 +334,98 @@ impl Graph {
         }
         c
     }
-    /// Next edge to traverse: current node's edges first (DFS), then the
-    /// shallowest frontier node with an allowed unexplored edge.
-    pub fn next_edge(&self, settings: &ExploreSettings) -> Option<String> {
-        let allowed = |e: &EdgeRecord| {
-            e.status == EdgeStatus::Unexplored
-                && settings.allows(e.safety)
-                && self.node(&e.from).is_some_and(|n| n.depth < settings.max_depth && !n.external)
-        };
-        if let Some(e) = self.edges.iter().find(|e| e.from == self.current_node && allowed(e)) {
-            return Some(e.id.clone());
+    pub fn template_count(&self) -> usize {
+        self.nodes.iter().map(|n| n.template_key.as_str()).collect::<HashSet<_>>().len()
+    }
+    pub fn templates(&self) -> HashSet<String> {
+        self.nodes.iter().map(|n| n.template_key.clone()).collect()
+    }
+    fn scroll_traversed_for_template(&self, template_key: &str) -> usize {
+        self.edges.iter().filter(|e| {
+            e.source == "scroll" && e.status.terminal()
+                && self.node(&e.from).is_some_and(|n| n.template_key == template_key)
+        }).count()
+    }
+    pub fn scroll_discovered_for_template(&self, template_key: &str) -> usize {
+        self.edges.iter().filter(|e| {
+            e.source == "scroll"
+                && self.node(&e.from).is_some_and(|n| n.template_key == template_key)
+        }).count()
+    }
+    fn edge_allowed(&self, e: &EdgeRecord, settings: &ExploreSettings) -> bool {
+        if e.status != EdgeStatus::Unexplored || !settings.allows(e.safety) { return false; }
+        let Some(node) = self.node(&e.from) else { return false };
+        if node.depth >= settings.max_depth || node.external || node.loading_timeout { return false; }
+        if e.source == "scroll"
+            && self.scroll_traversed_for_template(&node.template_key) >= settings.max_scroll_per_template {
+            return false;
         }
-        let mut frontier: Vec<&EdgeRecord> = self.edges.iter().filter(|e| allowed(e)).collect();
-        frontier.sort_by_key(|e| (self.node(&e.from).map(|n| n.depth).unwrap_or(usize::MAX), e.id.clone()));
+        true
+    }
+    /// Next edge to traverse: current node's likely actions first (DFS),
+    /// then the shallowest frontier node. Scroll/generic OCR text goes last.
+    pub fn next_edge(&self, settings: &ExploreSettings) -> Option<String> {
+        let mut current: Vec<&EdgeRecord> = self.edges.iter()
+            .filter(|e| e.from == self.current_node && self.edge_allowed(e, settings)).collect();
+        current.sort_by_key(|e| (edge_priority(&e.label, &e.source, e.safety), e.id.clone()));
+        if let Some(e) = current.first() { return Some(e.id.clone()); }
+        let mut frontier: Vec<&EdgeRecord> = self.edges.iter()
+            .filter(|e| self.edge_allowed(e, settings)).collect();
+        frontier.sort_by_key(|e| (
+            self.node(&e.from).map(|n| n.depth).unwrap_or(usize::MAX),
+            edge_priority(&e.label, &e.source, e.safety),
+            e.id.clone(),
+        ));
         frontier.first().map(|e| e.id.clone())
+    }
+    /// Intelligent completion, separate from hard caps in the caller.
+    /// Saturation = at least 80% of allowed-safety edges are terminal and
+    /// every remaining allowed edge is low value (scroll or generic OCR
+    /// content), after enough work to have seen the app's main templates.
+    pub fn stop_decision(&self, settings: &ExploreSettings) -> Option<StopReason> {
+        if !self.stop_reason.is_empty() { return StopReason::parse(&self.stop_reason); }
+        if self.recovery_failures >= 3 { return Some(StopReason::RecoveryExhausted); }
+        let frontier: Vec<&EdgeRecord> = self.edges.iter()
+            .filter(|e| self.edge_allowed(e, settings)).collect();
+        if frontier.is_empty() {
+            let depth_only = self.edges.iter().any(|e| {
+                e.status == EdgeStatus::Unexplored && settings.allows(e.safety)
+                    && self.node(&e.from).is_some_and(|n| n.depth >= settings.max_depth && !n.external)
+            });
+            if depth_only { return Some(StopReason::MaxDepthOnly); }
+            if self.nodes.iter().any(|n| n.loading_timeout) { return Some(StopReason::LoadingTimeout); }
+            return Some(StopReason::FrontierEmpty);
+        }
+        if self.no_new_node_streak >= settings.no_new_node_limit {
+            return Some(StopReason::NoNewNodeStreak);
+        }
+        let allowed_total = self.edges.iter().filter(|e| settings.allows(e.safety)).count();
+        let allowed_terminal = self.edges.iter()
+            .filter(|e| settings.allows(e.safety) && e.status.terminal()).count();
+        let ratio = if allowed_total == 0 { 0.0 } else { allowed_terminal as f32 / allowed_total as f32 };
+        let remaining_low_value = frontier.iter().all(|e| low_value_edge(e));
+        if self.actions >= 8 && self.template_count() >= 2 && ratio >= 0.8 && remaining_low_value {
+            return Some(StopReason::Saturated);
+        }
+        None
+    }
+    /// After a no-op, identical labels on the same template are almost
+    /// certainly the same dead text; do not spend actions proving it again.
+    pub fn suppress_similar_noop(&mut self, edge_id: &str) -> usize {
+        let Some(edge) = self.edge(edge_id).cloned() else { return 0 };
+        let Some(template) = self.node(&edge.from).map(|n| n.template_key.clone()) else { return 0 };
+        let label = normalize_text(&edge.label);
+        let mut suppressed = 0;
+        for e in self.edges.iter_mut() {
+            if e.id != edge_id && e.status == EdgeStatus::Unexplored
+                && normalize_text(&e.label) == label && e.source == edge.source
+                && self.nodes.iter().any(|n| n.id == e.from && n.template_key == template) {
+                e.status = EdgeStatus::Blocked;
+                e.result = format!("blocked: suppressed similar no-op {edge_id} on same template");
+                suppressed += 1;
+            }
+        }
+        suppressed
     }
     /// Known route of explored edges from one node to another (BFS), used
     /// to navigate back to a frontier node's screen without the LLM.
@@ -350,7 +497,8 @@ pub fn classify_safety(label: &str, editable: bool) -> Safety {
     let n = normalize_text(label);
     if n.is_empty() { return if editable { Safety::NeedsInput } else { Safety::Safe }; }
     if contains_phrase(&n, DESTRUCTIVE) { return Safety::Destructive; }
-    if n == "search" || n.starts_with("search ") || n.contains("search contacts") || n.contains("search here") {
+    // Opening/focusing search is safe; typing into it is a later step.
+    if search_placeholder_like(label) {
         return Safety::Safe;
     }
     if contains_phrase(&n, &["password", "otp", "pin"]) { return Safety::NeedsInput; }
@@ -382,6 +530,70 @@ pub fn keyboard_like(ocr_text: &str) -> bool {
     let n = normalize_text(ocr_text);
     // A visible QWERTY row OCRs as a run of single letters.
     n.contains("q w e r t y") || n.contains("a s d f g h") || n.contains("z x c v b n")
+}
+
+/// Generic loading state. Gerunds/status phrases only: a "Sync" or
+/// "Refresh" button is an action, "Syncing..." is a loading screen.
+pub fn loading_like(text: &str) -> bool {
+    let n = normalize_text(text);
+    if n.is_empty() { return false; }
+    let padded = format!(" {n} ");
+    [
+        "loading", "please wait", "fetching", "syncing", "refreshing",
+        "connecting", "initializing", "initialising", "preparing",
+        "just a moment", "working on it", "getting things ready",
+        "loading contacts", "loading data", "loading content",
+    ].iter().any(|p| padded.contains(&format!(" {} ", normalize_text(p))))
+        || n.contains("loading") && (text.contains("...") || text.contains('…'))
+}
+
+pub fn search_placeholder_like(label: &str) -> bool {
+    let raw = label.trim();
+    let n = normalize_text(raw);
+    if n == "search" || n.starts_with("search ") || n.contains("search contacts")
+        || n.contains("search here") || n.contains("search by") {
+        return true;
+    }
+    // OCR often drops the word Search and leaves the placeholder tail,
+    // e.g. "name," + "email, phone, city..." on the Contacts screen.
+    let fields = ["name", "email", "phone", "city", "contact", "contacts"]
+        .iter().filter(|w| format!(" {n} ").contains(&format!(" {w} "))).count();
+    (raw.contains("...") || raw.contains('…') || raw.contains(','))
+        && fields >= 2
+}
+
+fn placeholder_like(label: &str) -> bool {
+    let raw = label.trim();
+    let n = normalize_text(raw);
+    if search_placeholder_like(raw) { return false; }
+    raw.contains("...") || raw.contains('…')
+        || n.starts_with("enter ") || n.starts_with("type ")
+        || (raw.ends_with(',') && n.split_whitespace().count() <= 2)
+}
+
+/// Lower is more likely to be a real navigation/action edge.
+pub fn edge_priority(label: &str, source: &str, safety: Safety) -> usize {
+    let n = normalize_text(label);
+    if source == "scroll" { return 90; }
+    if search_placeholder_like(label) || n == "search" { return 10; }
+    let first = n.split_whitespace().next().unwrap_or("");
+    if matches!(first, "new" | "add" | "create" | "+" | "plus") || n == "new" { return 0; }
+    if matches!(first,
+        "filter" | "sort" | "menu" | "settings" | "home" | "profile" | "account"
+        | "orders" | "messages" | "notifications" | "back" | "next" | "done"
+        | "cancel" | "edit" | "details" | "continue" | "retry" | "ok" | "yes" | "no"
+        | "login" | "register" | "share" | "list" | "inbox" | "cart" | "checkout") {
+        return 20;
+    }
+    if matches!(safety, Safety::Destructive | Safety::Caution | Safety::External | Safety::NeedsInput) {
+        return 25;
+    }
+    if source == "tree" { return 30; }
+    50
+}
+
+pub fn low_value_edge(edge: &EdgeRecord) -> bool {
+    edge.source == "scroll" || edge_priority(&edge.label, &edge.source, edge.safety) >= 50
 }
 
 
@@ -570,6 +782,7 @@ pub struct Candidate {
     pub action_json: String,
     pub selector: Selector,
     pub safety: Safety,
+    pub priority: usize,
 }
 
 fn tap_json(x: f32, y: f32) -> String { format!("{{\"tool\":\"tap\",\"x\":{},\"y\":{}}}", x.round() as i64, y.round() as i64) }
@@ -600,8 +813,10 @@ pub fn tree_candidates(tree: &str, width: usize, height: usize) -> Vec<Candidate
         if !enabled || !(clickable || long_clickable || editable) { continue; }
         if label == "[redacted]" { continue; }
         if bounds.top < height as f32 * 0.035 { continue; }
-        if !label.is_empty() && volatile_label(label) { continue; }
-        let display = if label.is_empty() {
+        if !label.is_empty() && (volatile_label(label) || loading_like(label)) { continue; }
+        let display = if search_placeholder_like(label) {
+            "Search".to_string()
+        } else if label.is_empty() {
             // Unlabelled icon button: name it by role + position so the
             // graph still shows an edge the user can recognise.
             let (rx, ry) = relative(bounds, width, height);
@@ -631,12 +846,13 @@ pub fn tree_candidates(tree: &str, width: usize, height: usize) -> Vec<Candidate
             action_json,
             selector: Selector {
                 element_id: id.to_string(),
-                tree_text: display,
+                tree_text: display.clone(),
                 ocr_text: String::new(),
                 bounds,
                 relative: relative(bounds, width, height),
             },
             safety,
+            priority: edge_priority(&display, "tree", safety),
         });
     }
     out
@@ -676,7 +892,7 @@ pub fn ocr_phrases(ocr: &OcrResult, width: usize, height: usize) -> Vec<(String,
         let label = group.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
         let label = label.trim().to_string();
         if label.len() < 2 || label.len() > 64 || label.split_whitespace().count() > 7 { return None; }
-        if volatile_label(&label) { return None; }
+        if volatile_label(&label) || loading_like(&label) { return None; }
         let bounds = Bounds {
             left: group.iter().map(|w| w.left).min().unwrap_or(0) as f32,
             top: group.iter().map(|w| w.top).min().unwrap_or(0) as f32,
@@ -696,21 +912,29 @@ pub fn ocr_phrases(ocr: &OcrResult, width: usize, height: usize) -> Vec<(String,
 }
 
 pub fn ocr_candidates(ocr: &OcrResult, width: usize, height: usize) -> Vec<Candidate> {
-    ocr_phrases(ocr, width, height).into_iter().map(|(label, bounds, _conf)| {
+    ocr_phrases(ocr, width, height).into_iter().filter_map(|(raw_label, bounds, _conf)| {
+        if loading_like(&raw_label) || placeholder_like(&raw_label) { return None; }
+        let label = if search_placeholder_like(&raw_label) {
+            "Search".to_string()
+        } else {
+            raw_label.clone()
+        };
         let (x, y) = bounds.center();
-        Candidate {
-            safety: classify_safety(&label, false),
+        let safety = classify_safety(&raw_label, false);
+        Some(Candidate {
+            safety,
+            priority: edge_priority(&label, "ocr", safety),
             label: label.clone(),
             source: "ocr".into(),
             action_json: tap_json(x, y),
             selector: Selector {
                 element_id: String::new(),
                 tree_text: String::new(),
-                ocr_text: label,
+                ocr_text: raw_label,
                 bounds,
                 relative: relative(bounds, width, height),
             },
-        }
+        })
     }).collect()
 }
 
@@ -724,6 +948,7 @@ pub fn scroll_candidates(width: usize, height: usize) -> Vec<Candidate> {
                 cx.round() as i64, top.round() as i64, cx.round() as i64, bottom.round() as i64),
             selector: Selector { bounds: Bounds { left: cx - 40., top: bottom, right: cx + 40., bottom: top }, relative: (0.5, 0.5), ..Default::default() },
             safety: Safety::Safe,
+            priority: 90,
         },
         Candidate {
             label: "Scroll up".into(),
@@ -732,25 +957,43 @@ pub fn scroll_candidates(width: usize, height: usize) -> Vec<Candidate> {
                 cx.round() as i64, bottom.round() as i64, cx.round() as i64, top.round() as i64),
             selector: Selector { bounds: Bounds { left: cx - 40., top: bottom, right: cx + 40., bottom: top }, relative: (0.5, 0.5), ..Default::default() },
             safety: Safety::Safe,
+            priority: 91,
         },
     ]
 }
 
 /// Merge tree + OCR (+ scroll) candidates: tree wins overlaps, OCR fills
 /// canvas screens, repeated list rows are capped to representatives.
-pub fn discover_edges(tree: &str, ocr: Option<&OcrResult>, width: usize, height: usize, settings: &ExploreSettings) -> Vec<Candidate> {
+/// The screen title/header and loading/status text are not tap edges
+/// unless the tree explicitly says the element is clickable/editable.
+pub fn discover_edges(tree: &str, ocr: Option<&OcrResult>, width: usize, height: usize, settings: &ExploreSettings, title: &str) -> Vec<Candidate> {
+    let title_n = normalize_text(title);
     let mut out = tree_candidates(tree, width, height);
     if let Some(ocr) = ocr {
         for cand in ocr_candidates(ocr, width, height) {
-            // Same label at a different place is a different row/button;
-            // only overlap (or same label, near-identical centre) dedupes.
+            let label_n = normalize_text(&cand.label);
+            let top = cand.selector.bounds.top;
+            let header_zone = top < height as f32 * 0.18;
+            let title_match = !title_n.is_empty()
+                && (label_n == title_n || title_n.starts_with(&format!("{label_n} ")));
+            let all_caps_header = header_zone
+                && cand.label.chars().any(|c| c.is_ascii_alphabetic())
+                && cand.label == cand.label.to_ascii_uppercase()
+                && cand.priority >= 50;
+            if loading_like(&cand.label) || placeholder_like(&cand.selector.ocr_text) { continue; }
+            if header_zone && title_match && cand.priority >= 50 { continue; }
+            if all_caps_header { continue; }
+            // Same label at a different place is usually a different row;
+            // overlap, same-row search fragments, or near-identical centre dedupe.
             let (cx, cy) = cand.selector.bounds.center();
             let duplicate = out.iter().any(|e| {
                 let (ex, ey) = e.selector.bounds.center();
                 e.selector.bounds.overlaps(&cand.selector.bounds)
                     || e.selector.bounds.contains_point(cx, cy)
-                    || (normalize_text(&e.label) == normalize_text(&cand.label)
+                    || (normalize_text(&e.label) == label_n
                         && (ex - cx).abs() < 40. && (ey - cy).abs() < 40.)
+                    || (label_n == "search" && normalize_text(&e.label) == "search"
+                        && (ey - cy).abs() < 70.)
             });
             if !duplicate { out.push(cand); }
         }
@@ -761,16 +1004,33 @@ pub fn discover_edges(tree: &str, ocr: Option<&OcrResult>, width: usize, height:
     if launcher {
         out.retain(|c| !matches!(normalize_text(&c.label).as_str(), "open apk" | "files" | "settings"));
     }
-    out.retain(|c| c.source == "scroll" || !volatile_label(&c.label));
-    // Cap repeated rows: same label shape (digits stripped) keeps 3 samples.
+    out.retain(|c| c.source == "scroll"
+        || (!volatile_label(&c.label) && !loading_like(&c.label)
+            && !(c.source == "ocr" && placeholder_like(&c.selector.ocr_text))));
+    // Likely actions first, generic OCR content/rows next, scroll last.
+    out.sort_by(|a, b| {
+        a.priority.cmp(&b.priority)
+            .then(a.selector.bounds.top.partial_cmp(&b.selector.bounds.top).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.selector.bounds.left.partial_cmp(&b.selector.bounds.left).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    // Cap repeated rows: same label shape (digits stripped) keeps only
+    // representative samples, and generic OCR row/content candidates are
+    // capped per screen so every contact/detail field is not traversed.
+    let row_limit = settings.representative_rows.max(1);
     let mut shape_counts: HashMap<String, usize> = HashMap::new();
+    let mut generic_rows = 0usize;
     out.retain(|c| {
         if c.source == "scroll" { return true; }
         let shape: String = normalize_text(&c.label).chars()
             .map(|ch| if ch.is_ascii_digit() { '#' } else { ch }).collect();
         let count = shape_counts.entry(shape).or_insert(0);
         *count += 1;
-        *count <= 3
+        if *count > row_limit { return false; }
+        if c.priority >= 50 {
+            generic_rows += 1;
+            if generic_rows > row_limit { return false; }
+        }
+        true
     });
     if settings.scroll_edges {
         for cand in scroll_candidates(width, height) {
@@ -795,12 +1055,12 @@ fn bounds_json(b: &Bounds) -> String {
 pub fn graph_json(graph: &Graph, settings: &ExploreSettings) -> String {
     let cov = graph.coverage();
     let nodes = graph.nodes.iter().map(|n| format!(
-        "{{\"id\":{},\"fingerprint\":{},\"template_key\":{},\"title\":{},\"package\":{},\"activity\":{},\"depth\":{},\"screenshot\":{},\"tree_empty\":{},\"tree_text\":{},\"ocr_text\":{},\"first_seen_step\":{},\"visit_count\":{},\"external\":{},\"labels\":{}}}",
+        "{{\"id\":{},\"fingerprint\":{},\"template_key\":{},\"title\":{},\"package\":{},\"activity\":{},\"depth\":{},\"screenshot\":{},\"tree_empty\":{},\"tree_text\":{},\"ocr_text\":{},\"first_seen_step\":{},\"visit_count\":{},\"external\":{},\"loading_timeout\":{},\"labels\":{}}}",
         json_string(&n.id), json_string(&n.fingerprint), json_string(&n.template_key),
         json_string(&n.title), json_string(&n.package), json_string(&n.activity),
         n.depth, json_string(&n.screenshot), n.tree_empty,
         json_string(&n.tree_text), json_string(&n.ocr_text),
-        n.first_seen_step, n.visit_count, n.external, json_string(&n.labels),
+        n.first_seen_step, n.visit_count, n.external, n.loading_timeout, json_string(&n.labels),
     )).collect::<Vec<_>>().join(",");
     let edges = graph.edges.iter().map(|e| format!(
         "{{\"id\":{},\"from\":{},\"to\":{},\"label\":{},\"source\":{},\"action\":{},\"selector\":{{\"element_id\":{},\"tree_text\":{},\"ocr_text\":{},\"bounds\":{},\"relative\":[{:.4},{:.4}]}},\"safety\":{},\"status\":{},\"result\":{},\"before_frame\":{},\"after_frame\":{},\"attempts\":{}}}",
@@ -815,13 +1075,13 @@ pub fn graph_json(graph: &Graph, settings: &ExploreSettings) -> String {
         e.attempts,
     )).collect::<Vec<_>>().join(",");
     format!(
-        "{{\"label\":{},\"package\":{},\"finished\":{},\"summary\":{},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{}}},\"coverage\":{{\"nodes\":{},\"edges\":{},\"explored\":{},\"blocked\":{},\"needs_input\":{},\"no_op\":{},\"crash\":{},\"external\":{},\"unexplored\":{},\"max_depth\":{},\"actions\":{}}},\"nodes\":[{}],\"edges\":[{}]}}",
+        "{{\"label\":{},\"package\":{},\"finished\":{},\"summary\":{},\"stop_reason\":{},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{},\"loading_timeout_secs\":{},\"no_new_node_limit\":{},\"max_scroll_per_template\":{},\"representative_rows\":{}}},\"coverage\":{{\"nodes\":{},\"templates\":{},\"edges\":{},\"explored\":{},\"blocked\":{},\"needs_input\":{},\"no_op\":{},\"crash\":{},\"external\":{},\"unexplored\":{},\"max_depth\":{},\"actions\":{},\"no_new_node_streak\":{},\"stop_reason\":{}}},\"nodes\":[{}],\"edges\":[{}]}}",
         json_string(&graph.label), json_string(&graph.package), graph.finished,
-        json_string(&graph.summary),
+        json_string(&graph.summary), json_string(&graph.stop_reason),
         settings.max_depth, settings.max_nodes, settings.max_actions, settings.timeout_secs,
-        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs,
-        cov.nodes, cov.edges, cov.explored, cov.blocked, cov.needs_input, cov.no_op,
-        cov.crash, cov.external, cov.unexplored, cov.max_depth, cov.actions,
+        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs, settings.loading_timeout_secs, settings.no_new_node_limit, settings.max_scroll_per_template, settings.representative_rows,
+        cov.nodes, cov.templates, cov.edges, cov.explored, cov.blocked, cov.needs_input, cov.no_op,
+        cov.crash, cov.external, cov.unexplored, cov.max_depth, cov.actions, cov.no_new_node_streak, json_string(&cov.stop_reason),
         nodes, edges,
     )
 }
@@ -829,12 +1089,12 @@ pub fn graph_json(graph: &Graph, settings: &ExploreSettings) -> String {
 pub fn manifest_json(graph: &Graph, settings: &ExploreSettings, output_dir: &str) -> String {
     let cov = graph.coverage();
     format!(
-        "{{\"kind\":\"tinydroid-explore\",\"label\":{},\"package\":{},\"output_dir\":{},\"started_ms\":{},\"finished\":{},\"summary\":{},\"coverage\":{},\"files\":{{\"graph\":\"graph.json\",\"events\":\"events.jsonl\",\"report\":\"report.html\",\"replay\":\"replay.jsonl\",\"nodes\":\"nodes/\",\"edges\":\"edges/\"}},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{}}}}}",
+        "{{\"kind\":\"tinydroid-explore\",\"label\":{},\"package\":{},\"output_dir\":{},\"started_ms\":{},\"finished\":{},\"summary\":{},\"stop_reason\":{},\"coverage\":{},\"files\":{{\"graph\":\"graph.json\",\"events\":\"events.jsonl\",\"report\":\"report.html\",\"replay\":\"replay.jsonl\",\"nodes\":\"nodes/\",\"edges\":\"edges/\"}},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{},\"loading_timeout_secs\":{},\"no_new_node_limit\":{},\"max_scroll_per_template\":{},\"representative_rows\":{}}}}}",
         json_string(&graph.label), json_string(&graph.package), json_string(output_dir),
-        graph.started_ms, graph.finished, json_string(&graph.summary),
+        graph.started_ms, graph.finished, json_string(&graph.summary), json_string(&graph.stop_reason),
         json_string(&cov.summary()),
         settings.max_depth, settings.max_nodes, settings.max_actions, settings.timeout_secs,
-        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs,
+        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs, settings.loading_timeout_secs, settings.no_new_node_limit, settings.max_scroll_per_template, settings.representative_rows,
     )
 }
 
@@ -846,20 +1106,20 @@ pub fn report_html(graph: &Graph, settings: &ExploreSettings) -> String {
     h.push_str("</title><style>body{font-family:system-ui,sans-serif;background:#0d1526;color:#e6eefc;margin:24px}h1{font-size:22px}.cov{display:flex;gap:10px;flex-wrap:wrap}.cov div{background:#16233f;border:1px solid #2b4470;border-radius:10px;padding:10px 14px}.nodes{display:flex;gap:14px;flex-wrap:wrap}.node{background:#16233f;border:1px solid #2b4470;border-radius:12px;padding:10px;width:230px}.node img{width:100%;border-radius:8px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #2b4470;padding:6px;text-align:left;vertical-align:top}.explored{color:#7ee2a0}.blocked,.needs_input{color:#ffd479}.crash,.external{color:#ff9a9a}.no_op{color:#9ab}.unexplored{color:#cfe0fb}code{color:#b0ffd0;word-break:break-all}small{color:#9db4d8}</style></head><body>");
     h.push_str(&format!("<h1>Exploration: {}</h1><p>{}</p>", html_escape(&graph.label), html_escape(&graph.summary)));
     h.push_str("<div class=\"cov\">");
-    for (k, v) in [("Nodes", cov.nodes), ("Edges", cov.edges), ("Explored", cov.explored),
+    for (k, v) in [("Nodes", cov.nodes), ("Templates", cov.templates), ("Edges", cov.edges), ("Explored", cov.explored),
         ("Blocked", cov.blocked), ("Needs input", cov.needs_input), ("No-op", cov.no_op),
         ("Crash", cov.crash), ("External", cov.external), ("Unexplored", cov.unexplored),
-        ("Max depth", cov.max_depth), ("Actions", cov.actions)] {
+        ("Max depth", cov.max_depth), ("Actions", cov.actions), ("No-new streak", cov.no_new_node_streak)] {
         h.push_str(&format!("<div><b>{v}</b><br><small>{k}</small></div>"));
     }
-    h.push_str(&format!("</div><p><small>safe_mode={} allow_destructive={} allow_external={} max_depth={} max_nodes={} max_actions={}</small></p>",
-        settings.safe_mode, settings.allow_destructive, settings.allow_external,
-        settings.max_depth, settings.max_nodes, settings.max_actions));
+    h.push_str(&format!("</div><p><small>stop_reason={} safe_mode={} allow_destructive={} allow_external={} max_depth={} max_nodes={} max_actions={} no_new_node_limit={} loading_timeout={}s</small></p>",
+        html_escape(if graph.stop_reason.is_empty() { "running" } else { &graph.stop_reason }), settings.safe_mode, settings.allow_destructive, settings.allow_external,
+        settings.max_depth, settings.max_nodes, settings.max_actions, settings.no_new_node_limit, settings.loading_timeout_secs));
     h.push_str("<h2>Screens (nodes)</h2><div class=\"nodes\">");
     for n in &graph.nodes {
         h.push_str(&format!(
-            "<div class=\"node\"><b>{} {}</b><br><small>depth {} visits {} tree_empty={} external={}</small><br><img src=\"{}\" alt=\"{}\"><br><small>{}</small></div>",
-            html_escape(&n.id), html_escape(&n.title), n.depth, n.visit_count, n.tree_empty, n.external,
+            "<div class=\"node\"><b>{} {}</b><br><small>depth {} visits {} tree_empty={} external={} loading_timeout={}</small><br><img src=\"{}\" alt=\"{}\"><br><small>{}</small></div>",
+            html_escape(&n.id), html_escape(&n.title), n.depth, n.visit_count, n.tree_empty, n.external, n.loading_timeout,
             html_escape(&n.screenshot), html_escape(&n.title),
             html_escape(&n.ocr_text.chars().take(220).collect::<String>()),
         ));
@@ -925,7 +1185,7 @@ pub fn encode_state(graph: &Graph, output_dir: &str) -> String {
             n.tree_empty as u8, esc(&n.tree_text), esc(&n.ocr_text),
             n.first_seen_step, n.visit_count, n.edges_discovered as u8));
         // external flag rides in a second line to keep old readers simple
-        out.push_str(&format!("nodex\t{}\t{}\t{}\n", esc(&n.id), n.external as u8, esc(&n.labels)));
+        out.push_str(&format!("nodex\t{}\t{}\t{}\t{}\n", esc(&n.id), n.external as u8, esc(&n.labels), n.loading_timeout as u8));
     }
     for e in &graph.edges {
         out.push_str(&format!("edge\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -937,7 +1197,7 @@ pub fn encode_state(graph: &Graph, output_dir: &str) -> String {
             e.safety.as_str(), e.status.as_str(), esc(&e.result),
             esc(&e.before_frame), esc(&e.after_frame), e.attempts));
     }
-    out.push_str(&format!("meta2\t{}\t{}\n", graph.root_pending as u8, esc(&graph.recovery_target)));
+    out.push_str(&format!("meta2\t{}\t{}\t{}\t{}\t{}\n", graph.root_pending as u8, esc(&graph.recovery_target), esc(&graph.stop_reason), graph.no_new_node_streak, graph.recovery_failures));
     for event in &graph.events { out.push_str(&format!("event\t{}\n", esc(event))); }
     for line in &graph.replay { out.push_str(&format!("replay\t{}\n", esc(line))); }
     out
@@ -948,6 +1208,7 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
     let mut output_dir = String::new();
     let mut external: HashMap<String, bool> = HashMap::new();
     let mut labels: HashMap<String, String> = HashMap::new();
+    let mut loading_timeouts: HashMap<String, bool> = HashMap::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         match f.first().copied() {
@@ -968,11 +1229,11 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
                     tree_empty: f[9] == "1", tree_text: unesc(f[10]), ocr_text: unesc(f[11]),
                     first_seen_step: f[12].parse().unwrap_or(0),
                     visit_count: f[13].parse().unwrap_or(0),
-                    edges_discovered: f[14] == "1", external: false, labels: String::new(),
+                    edges_discovered: f[14] == "1", external: false, loading_timeout: false, labels: String::new(),
                 });
             }
-            Some("nodex") if f.len() >= 3 => { external.insert(unesc(f[1]), f[2] == "1"); if f.len() >= 4 { labels.insert(unesc(f[1]), unesc(f[3])); } }
-            Some("meta2") if f.len() >= 3 => { graph.root_pending = f[1] == "1"; graph.recovery_target = unesc(f[2]); }
+            Some("nodex") if f.len() >= 3 => { external.insert(unesc(f[1]), f[2] == "1"); if f.len() >= 4 { labels.insert(unesc(f[1]), unesc(f[3])); } if f.len() >= 5 { loading_timeouts.insert(unesc(f[1]), f[4] == "1"); } }
+            Some("meta2") if f.len() >= 3 => { graph.root_pending = f[1] == "1"; graph.recovery_target = unesc(f[2]); if f.len() >= 6 { graph.stop_reason = unesc(f[3]); graph.no_new_node_streak = f[4].parse().unwrap_or(0); graph.recovery_failures = f[5].parse().unwrap_or(0); } }
             Some("edge") if f.len() >= 18 => {
                 let b: Vec<f32> = f[10].split(',').map(|v| v.parse().unwrap_or(0.)).collect();
                 let r: Vec<f32> = f[11].split(',').map(|v| v.parse().unwrap_or(0.)).collect();
@@ -1001,6 +1262,7 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
     for node in graph.nodes.iter_mut() {
         if let Some(v) = external.get(&node.id) { node.external = *v; }
         if let Some(v) = labels.get(&node.id) { node.labels = v.clone(); }
+        if let Some(v) = loading_timeouts.get(&node.id) { node.loading_timeout = *v; }
     }
     if graph.label.is_empty() && graph.nodes.is_empty() { return None; }
     Some((graph, output_dir))
@@ -1082,7 +1344,7 @@ mod tests {
 5\t1\t1\t4\t1\t2\t190\t460\t30\t26\t92\t3\n\
 5\t1\t1\t5\t1\t1\t40\t560\t140\t26\t92\tContact\n\
 5\t1\t1\t5\t1\t2\t190\t560\t30\t26\t92\t4");
-        let edges = discover_edges(tree, Some(&ocr), 720, 1280, &ExploreSettings::default());
+        let edges = discover_edges(tree, Some(&ocr), 720, 1280, &ExploreSettings::default(), "Contacts");
         assert_eq!(edges.iter().filter(|e| e.label == "NEW").count(), 1);
         assert_eq!(edges.iter().filter(|e| e.label.starts_with("Contact")).count(), 3, "{edges:?}");
         assert!(edges.iter().any(|e| e.label == "Scroll down"));
@@ -1095,7 +1357,7 @@ mod tests {
             title: id.into(), package: String::new(), activity: String::new(), depth,
             screenshot: format!("nodes/{id}.jpg"), tree_empty: true,
             tree_text: String::new(), ocr_text: String::new(),
-            first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false, labels: String::new(),
+            first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false, loading_timeout: false, labels: String::new(),
         }
     }
     fn edge(id: &str, from: &str, to: Option<&str>, status: EdgeStatus) -> EdgeRecord {
@@ -1209,7 +1471,7 @@ mod volatile_tests {
             id: "screen_0001".into(), fingerprint: "fp-a".into(), template_key: tpl_a.clone(),
             title: "Contacts".into(), package: String::new(), activity: String::new(), depth: 0,
             screenshot: String::new(), tree_empty: true, tree_text: String::new(), ocr_text: String::new(),
-            first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false,
+            first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false, loading_timeout: false,
             labels: "new|search contacts|alexander jones".into(),
         };
         g.nodes.push(n.clone());
@@ -1231,9 +1493,161 @@ mod volatile_tests {
 5\t1\t1\t6\t1\t1\t360\t560\t60\t26\t96\tOpen\n\
 5\t1\t1\t6\t1\t2\t430\t560\t50\t26\t96\tAPK\n\
 5\t1\t1\t7\t1\t1\t40\t700\t140\t26\t96\tcontacts_m");
-        let edges = discover_edges("", Some(&ocr), 720, 1280, &ExploreSettings::default());
+        let edges = discover_edges("", Some(&ocr), 720, 1280, &ExploreSettings::default(), "Wednesday");
         let labels: Vec<&str> = edges.iter().map(|e| e.label.as_str()).collect();
         assert!(!labels.iter().any(|l| l.contains("Wednesday") || l.contains("MB") || *l == "Files" || *l == "Settings" || l.contains("Open")), "{labels:?}");
         assert!(labels.contains(&"contacts_m"), "{labels:?}");
+    }
+}
+
+
+#[cfg(test)]
+mod stopping_tests {
+    use super::*;
+    use crate::ai_ocr::parse_ocr_output;
+
+    fn ocr_tsv(rows: &[(i32, i32, i32, &str)]) -> crate::ai_ocr::OcrResult {
+        let mut tsv = String::from("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n");
+        for (i, (left, top, width, text)) in rows.iter().enumerate() {
+            tsv.push_str(&format!("5\t1\t{}\t1\t1\t1\t{}\t{}\t{}\t26\t96\t{}\n", i + 1, left, top, width, text));
+        }
+        parse_ocr_output(&tsv)
+    }
+
+    #[test]
+    fn loading_detection_is_generic_not_action_labels() {
+        assert!(loading_like("CONTACTS LOADING CONTACTS..."));
+        assert!(loading_like("Please wait"));
+        assert!(loading_like("Fetching data"));
+        assert!(loading_like("Syncing"));
+        assert!(!loading_like("Sync now"));
+        assert!(!loading_like("Refresh"));
+        assert!(!loading_like("Contacts NEW Search"));
+    }
+
+    #[test]
+    fn header_loading_and_search_placeholder_edges() {
+        // Live Contacts loading root: header + fragmented search placeholder
+        // + loading text. Header/loading must not be edges; search opens safe.
+        let ocr = ocr_tsv(&[
+            (40, 90, 170, "CONTACTS"),
+            (580, 90, 60, "NEW"),
+            (40, 180, 70, "name,"),
+            (130, 180, 260, "email,"),
+            (40, 300, 220, "LOADING"),
+        ]);
+        // The fragmented placeholder words above do not form one phrase in
+        // this synthetic TSV, so also check the direct classifier path.
+        assert!(search_placeholder_like("email, phone, city..."));
+        assert_eq!(classify_safety("email, phone, city...", false), Safety::Safe);
+        assert_eq!(classify_safety("Enter email...", false), Safety::NeedsInput);
+        let edges = discover_edges("", Some(&ocr), 720, 1280, &ExploreSettings::default(), "CONTACTS");
+        let labels: Vec<&str> = edges.iter().map(|e| e.label.as_str()).collect();
+        assert!(!labels.contains(&"CONTACTS"), "{labels:?}");
+        assert!(!labels.iter().any(|l| loading_like(l)), "{labels:?}");
+        assert_eq!(labels.first().copied(), Some("NEW"), "{labels:?}");
+
+        let search_ocr = parse_ocr_output("level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t40\t180\t90\t26\t96\tSearch\n\
+5\t1\t1\t1\t1\t2\t140\t180\t40\t26\t96\tby\n\
+5\t1\t1\t1\t1\t3\t190\t180\t70\t26\t96\tname,\n\
+5\t1\t1\t1\t1\t4\t270\t180\t80\t26\t96\temail,");
+        let edges = discover_edges("", Some(&search_ocr), 720, 1280, &ExploreSettings::default(), "Contacts");
+        let search = edges.iter().find(|e| e.label == "Search").expect("search edge");
+        assert_eq!(search.safety, Safety::Safe);
+        assert!(search.priority < edge_priority("Alexander Jones", "ocr", Safety::Safe));
+    }
+
+    #[test]
+    fn representative_row_cap_and_priority_order() {
+        let ocr = ocr_tsv(&[
+            (40, 300, 180, "Alexander"),
+            (40, 400, 160, "Ava"),
+            (40, 500, 170, "Emma"),
+            (40, 600, 180, "Liam"),
+            (580, 90, 60, "NEW"),
+        ]);
+        let settings = ExploreSettings { representative_rows: 2, ..Default::default() };
+        let edges = discover_edges("", Some(&ocr), 720, 1280, &settings, "Contacts");
+        let labels: Vec<&str> = edges.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels.first().copied(), Some("NEW"), "{labels:?}");
+        assert_eq!(edges.iter().filter(|e| e.source == "ocr" && e.priority >= 50).count(), 2, "{labels:?}");
+        assert_eq!(labels.last().copied(), Some("Scroll up"), "{labels:?}");
+    }
+
+    fn stop_node(id: &str, template: &str, depth: usize) -> NodeRecord {
+        NodeRecord {
+            id: id.into(), fingerprint: format!("fp-{id}"), template_key: template.into(),
+            title: id.into(), package: String::new(), activity: String::new(), depth,
+            screenshot: String::new(), tree_empty: true, tree_text: String::new(),
+            ocr_text: String::new(), first_seen_step: 0, visit_count: 1,
+            edges_discovered: true, external: false, loading_timeout: false, labels: String::new(),
+        }
+    }
+    fn stop_edge(id: &str, from: &str, label: &str, source: &str, status: EdgeStatus) -> EdgeRecord {
+        EdgeRecord {
+            id: id.into(), from: from.into(), to: None, label: label.into(),
+            source: source.into(), action_json: "{\"tool\":\"tap\",\"x\":1,\"y\":2}".into(),
+            selector: Selector::default(), safety: Safety::Safe, status,
+            result: String::new(), before_frame: String::new(), after_frame: String::new(),
+            attempts: 0,
+        }
+    }
+
+    #[test]
+    fn no_new_streak_saturation_scroll_cap_and_stop_reasons() {
+        let settings = ExploreSettings::default();
+        assert_eq!((settings.max_nodes, settings.max_actions, settings.timeout_secs), (30, 60, 300));
+        assert_eq!(StopReason::parse("saturated"), Some(StopReason::Saturated));
+        assert_eq!(StopReason::LoadingTimeout.as_str(), "loading_timeout");
+
+        // No-new-template streak stops even with frontier left.
+        let mut g = Graph { current_node: "screen_0001".into(), actions: 12, no_new_node_streak: 12, ..Default::default() };
+        g.nodes = vec![stop_node("screen_0001", "tpl-a", 0)];
+        g.edges = vec![stop_edge("edge_0001", "screen_0001", "NEW", "ocr", EdgeStatus::Unexplored)];
+        assert_eq!(g.stop_decision(&settings), Some(StopReason::NoNewNodeStreak));
+
+        // Saturation: most safe edges terminal, remaining only scroll/generic.
+        let mut g = Graph { current_node: "screen_0001".into(), actions: 10, no_new_node_streak: 2, ..Default::default() };
+        g.nodes = vec![stop_node("screen_0001", "tpl-a", 0), stop_node("screen_0002", "tpl-b", 1)];
+        g.edges = (1..=8).map(|i| stop_edge(&format!("edge_{i:04}"), "screen_0001", "NEW", "ocr", EdgeStatus::Explored)).collect();
+        g.edges.push(stop_edge("edge_0009", "screen_0001", "Scroll down", "scroll", EdgeStatus::Unexplored));
+        g.edges.push(stop_edge("edge_0010", "screen_0001", "Alexander Jones", "ocr", EdgeStatus::Unexplored));
+        assert_eq!(g.stop_decision(&settings), Some(StopReason::Saturated));
+
+        // Scroll cap per template: two traversed scrolls block the third.
+        let mut g = Graph { current_node: "screen_0001".into(), ..Default::default() };
+        g.nodes = vec![stop_node("screen_0001", "tpl-a", 0), stop_node("screen_0002", "tpl-a", 0)];
+        g.edges = vec![
+            stop_edge("edge_0001", "screen_0001", "Scroll down", "scroll", EdgeStatus::Explored),
+            stop_edge("edge_0002", "screen_0002", "Scroll up", "scroll", EdgeStatus::NoOp),
+            stop_edge("edge_0003", "screen_0002", "Scroll down", "scroll", EdgeStatus::Unexplored),
+        ];
+        assert_eq!(g.next_edge(&settings), None);
+        assert_eq!(g.stop_decision(&settings), Some(StopReason::FrontierEmpty));
+
+        // Frontier empty vs max-depth-only.
+        let mut g = Graph::default();
+        g.nodes = vec![stop_node("screen_0001", "tpl-a", 4)];
+        g.edges = vec![stop_edge("edge_0001", "screen_0001", "NEW", "ocr", EdgeStatus::Unexplored)];
+        assert_eq!(g.stop_decision(&settings), Some(StopReason::MaxDepthOnly));
+    }
+
+    #[test]
+    fn stop_state_round_trip() {
+        let mut g = Graph { label: "Contacts".into(), stop_reason: "saturated".into(), no_new_node_streak: 7, recovery_failures: 2, ..Default::default() };
+        let mut n = stop_node("screen_0001", "tpl-a", 0);
+        n.loading_timeout = true;
+        g.nodes = vec![n];
+        let (back, _) = decode_state(&encode_state(&g, "runs/x")).unwrap();
+        assert_eq!(back.stop_reason, "saturated");
+        assert_eq!(back.no_new_node_streak, 7);
+        assert_eq!(back.recovery_failures, 2);
+        assert!(back.nodes[0].loading_timeout);
+        let json = graph_json(&back, &ExploreSettings::default());
+        assert!(json.contains("\"stop_reason\":\"saturated\""), "{json}");
+        assert!(json.contains("\"loading_timeout\":true"), "{json}");
+        assert!(manifest_json(&back, &ExploreSettings::default(), "runs/x").contains("\"stop_reason\":\"saturated\""));
+        assert!(report_html(&back, &ExploreSettings::default()).contains("stop_reason=saturated"));
     }
 }
