@@ -344,6 +344,68 @@ fn error_snippet_redacted(body: &str, api_key: Option<&str>) -> String {
     sanitize_detail(&msg, api_key)
 }
 
+
+/// Log-safe request body: API key never appears in the body, but redact it
+/// anyway; replace screenshot base64 with its size so logs stay readable.
+fn loggable_request(body: &str, api_key: Option<&str>) -> String {
+    let mut out = String::with_capacity(body.len().min(4096));
+    let mut rest = body;
+    loop {
+        match rest.find("data:image/jpeg;base64,") {
+            Some(i) => {
+                out.push_str(&rest[..i]);
+                let after = &rest[i + "data:image/jpeg;base64,".len()..];
+                let end = after.find('"').unwrap_or(after.len());
+                out.push_str(&format!("[image jpeg base64 {} chars]", end));
+                rest = &after[end..];
+            }
+            None => { out.push_str(rest); break; }
+        }
+    }
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        out = out.replace(key, "[redacted]");
+    }
+    truncate_log(&out, 4000)
+}
+
+fn truncate_log(text: &str, max_chars: usize) -> String {
+    let flat = text.replace(['\n', '\r'], " ");
+    if flat.chars().count() <= max_chars { return flat; }
+    let head: String = flat.chars().take(max_chars).collect();
+    format!("{head}...[truncated {} chars]", flat.chars().count() - max_chars)
+}
+
+fn loggable_response(body: &str, api_key: Option<&str>) -> String {
+    let mut out = body.to_string();
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        out = out.replace(key, "[redacted]");
+    }
+    truncate_log(&out, 4000)
+}
+
+/// Read a response body in small chunks through a stack buffer.
+/// `read_to_string` grows a heap Vec and hands Winsock a large heap buffer;
+/// on Windows under TinyDroid (which packs/decommits heap pages while the
+/// AI worker blocks in recv) that intermittently faults with WSAEFAULT
+/// (os error 10014, invalid pointer). Small stack-buffer reads plus
+/// retrying the whole request on a read error avoid the dead end.
+/// Returns partial bytes alongside the error so they can be logged.
+fn read_body<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, (Vec<u8>, std::io::Error)> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if out.len() >= limit { break; }
+        let want = buf.len().min(limit - out.len());
+        match reader.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err((out, e)),
+        }
+    }
+    Ok(out)
+}
+
 pub fn chat(
     endpoint: &str,
     model: &str,
@@ -361,43 +423,68 @@ pub fn chat(
     )?;
     let body = build_request_body(model, messages);
     eprintln!("AI LLM request: model={model} endpoint={endpoint} vision={sends_image} body_bytes={} key={} timeouts=connect15s/read90s/write30s/overall120s retries=6", body.len(), if api_key.is_some() { "present" } else { "missing" });
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(90))
-        .timeout_write(Duration::from_secs(30))
-        .timeout(Duration::from_secs(120))
-        .build();
-    let mut request = agent
-        .post(endpoint)
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json");
-    if let Some(key) = api_key {
-        request = request.set("Authorization", &format!("Bearer {key}"));
-    }
+    eprintln!("AI LLM request headers: Content-Type=application/json Accept=application/json Accept-Encoding=identity Connection=close Authorization={}", if api_key.is_some() { "Bearer [redacted]" } else { "none" });
+    eprintln!("AI LLM request body: {}", loggable_request(&body, api_key));
     let started = std::time::Instant::now();
     for attempt in 0..6 {
+        // Fresh agent (no pooled connection reuse) and Connection: close on
+        // every attempt: a stale/reused socket is a prime suspect for the
+        // Windows WSAEFAULT (10014) response-read failures, and identity
+        // encoding keeps chunked/gzip handling out of the path entirely.
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(90))
+            .timeout_write(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
+            .build();
+        let mut request = agent
+            .post(endpoint)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .set("Accept-Encoding", "identity")
+            .set("Connection", "close");
+        if let Some(key) = api_key {
+            request = request.set("Authorization", &format!("Bearer {key}"));
+        }
         eprintln!("AI LLM attempt {}/6 elapsed={}s", attempt + 1, started.elapsed().as_secs());
-        match request.clone().send_string(&body) {
+        match request.send_string(&body) {
             Ok(response) => {
                 let status = response.status();
-                let mut text = String::new();
-                response.into_reader().take(4 * 1024 * 1024).read_to_string(&mut text)
-                    .map_err(|e| {
+                let content_type = response.header("Content-Type").unwrap_or("none").to_string();
+                let content_length = response.header("Content-Length").unwrap_or("none").to_string();
+                let transfer_encoding = response.header("Transfer-Encoding").unwrap_or("none").to_string();
+                match read_body(response.into_reader(), 4 * 1024 * 1024) {
+                    Ok(bytes) => {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        eprintln!("AI LLM response: status={status} elapsed={}s bytes={} content_type={content_type} content_length={content_length} transfer_encoding={transfer_encoding}", started.elapsed().as_secs(), text.len());
+                        eprintln!("AI LLM response body: {}", loggable_response(&text, api_key));
+                        return extract_content(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet_redacted(&text, api_key)));
+                    }
+                    Err((partial, e)) => {
                         let detail = sanitize_detail(&format!("{e} io_kind={:?} os_error={:?}", e.kind(), e.raw_os_error()), api_key);
-                        eprintln!("AI LLM response read error: status={status} attempt={} elapsed={}s detail={detail}", attempt + 1, started.elapsed().as_secs());
-                        format!("LLM response read failed after {}s: {detail}", started.elapsed().as_secs())
-                    })?;
-                eprintln!("AI LLM response: status={status} elapsed={}s bytes={}", started.elapsed().as_secs(), text.len());
-                return extract_content(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet_redacted(&text, api_key)));
+                        let partial_text = String::from_utf8_lossy(&partial).into_owned();
+                        eprintln!("AI LLM response read error: status={status} attempt={}/6 elapsed={}s partial_bytes={} content_type={content_type} content_length={content_length} transfer_encoding={transfer_encoding} detail={detail}", attempt + 1, started.elapsed().as_secs(), partial.len());
+                        eprintln!("AI LLM response partial body: {}", loggable_response(&partial_text, api_key));
+                        if let Some(delay) = transport_retry_delay(attempt) {
+                            eprintln!("AI LLM retrying in {}s (response read error)", delay.as_secs());
+                            std::thread::sleep(delay);
+                            continue;
+                        }
+                        return Err(format!("LLM response read failed after {}s (6 attempts): {detail}", started.elapsed().as_secs()));
+                    }
+                }
             }
             Err(ureq::Error::Status(status, response)) => {
                 let retry_after = response.header("Retry-After").map(|h| h.to_string());
                 let status_text = response.status_text().to_string();
-                let mut text = String::new();
-                let read_result = response.into_reader().take(8192).read_to_string(&mut text);
+                let (bytes, read_error) = match read_body(response.into_reader(), 64 * 1024) {
+                    Ok(b) => (b, None),
+                    Err((partial, e)) => (partial, Some(e)),
+                };
+                let text = String::from_utf8_lossy(&bytes).into_owned();
                 let snippet = error_snippet_redacted(&text, api_key);
-                let body_detail = sanitize_detail(&text, api_key);
-                eprintln!("AI LLM HTTP error: status={status} status_text={status_text} attempt={}/6 elapsed={}s retry_after={} detail={snippet} body={body_detail}{}", attempt + 1, started.elapsed().as_secs(), retry_after.as_deref().unwrap_or("none"), read_result.map(|_| String::new()).unwrap_or_else(|e| format!(" body_read_error={e} io_kind={:?}", e.kind())));
+                eprintln!("AI LLM HTTP error: status={status} status_text={status_text} attempt={}/6 elapsed={}s retry_after={} detail={snippet}{}", attempt + 1, started.elapsed().as_secs(), retry_after.as_deref().unwrap_or("none"), read_error.map(|e| format!(" body_read_error={e} io_kind={:?} os_error={:?}", e.kind(), e.raw_os_error())).unwrap_or_default());
+                eprintln!("AI LLM response body: {}", loggable_response(&text, api_key));
                 let server_wait = if status == 429 { rate_limit_wait(retry_after.as_deref(), &text) } else { None };
                 if let Some(delay) = retry_delay_with_wait(status, attempt, server_wait) {
                     eprintln!("AI LLM retrying in {:.1}s{}", delay.as_secs_f64(), if server_wait.is_some() { " (server rate-limit wait)" } else { "" });
@@ -516,5 +603,34 @@ mod tests {
         let out = sanitize_detail("line1\nkey=secret123\rline2", Some("secret123"));
         assert_eq!(out, "line1 key=[redacted] line2");
         assert_eq!(error_snippet_redacted(r#"{"error":{"message":"bad secret123"}}"#, Some("secret123")), "bad [redacted]");
+    }
+
+    #[test]
+    fn loggable_request_redacts_key_and_image_and_truncates() {
+        let body = build_request_body("m", &[Message::with_image("user", "look secret123", "QUJD".repeat(100))]);
+        let logged = loggable_request(&body, Some("secret123"));
+        assert!(!logged.contains("secret123"));
+        assert!(logged.contains("[redacted]"));
+        assert!(logged.contains("[image jpeg base64 400 chars]"));
+        assert!(!logged.contains("QUJDQUJD"));
+        let long = "x".repeat(5000);
+        let truncated = loggable_response(&long, None);
+        assert!(truncated.contains("[truncated 1000 chars]"));
+        assert_eq!(loggable_response("bad secret123", Some("secret123")), "bad [redacted]");
+    }
+
+    #[test]
+    fn read_body_chunks_limits_and_returns_partial_on_error() {
+        assert_eq!(read_body(std::io::Cursor::new(b"hello world".to_vec()), 5).unwrap(), b"hello");
+        struct Flaky { sent: bool }
+        impl Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent { self.sent = true; buf[..3].copy_from_slice(b"abc"); return Ok(3); }
+                Err(std::io::Error::from_raw_os_error(10014))
+            }
+        }
+        let (partial, err) = read_body(Flaky { sent: false }, 1024).unwrap_err();
+        assert_eq!(partial, b"abc");
+        assert_eq!(err.raw_os_error(), Some(10014));
     }
 }
