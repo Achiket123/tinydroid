@@ -171,6 +171,17 @@ pub fn json_bool(s: &str, field: &str) -> Option<bool> {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ChatReply { pub content: String, pub reasoning: String, pub finish_reason: String }
+
+pub fn extract_reply(body: &str) -> Option<ChatReply> {
+    let content = extract_content(body)?;
+    let scope = find_field_value(body, "choices").and_then(|c| find_field_value(c, "message")).unwrap_or(body);
+    let reasoning = json_field(scope, "reasoning_content").or_else(|| json_field(scope, "reasoning")).unwrap_or_default();
+    let finish_reason = json_field(body, "finish_reason").unwrap_or_default();
+    Some(ChatReply { content, reasoning, finish_reason })
+}
+
 pub fn extract_content(body: &str) -> Option<String> {
     // Prefer searching inside "message" inside "choices" so stray fields earlier don't shadow it.
     let scope = find_field_value(body, "choices")
@@ -334,7 +345,7 @@ pub fn build_request_body(model: &str, messages: &[Message]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"model\":{},\"messages\":[{msgs}],\"temperature\":0.1,\"max_tokens\":160,\"stream\":false}}",
+        "{{\"model\":{},\"messages\":[{msgs}],\"temperature\":0.1,\"max_tokens\":1024,\"stream\":false}}",
         json_string(model)
     )
 }
@@ -413,7 +424,7 @@ pub fn chat(
     messages: &[Message],
     vision: bool,
     consent_remote_screenshots: bool,
-) -> Result<String, String> {
+) -> Result<ChatReply, String> {
     let sends_image = messages.iter().any(|m| m.has_image());
     validate_endpoint(
         endpoint,
@@ -458,7 +469,7 @@ pub fn chat(
                         let text = String::from_utf8_lossy(&bytes).into_owned();
                         eprintln!("AI LLM response: status={status} elapsed={}s bytes={} content_type={content_type} content_length={content_length} transfer_encoding={transfer_encoding}", started.elapsed().as_secs(), text.len());
                         eprintln!("AI LLM response body: {}", loggable_response(&text, api_key));
-                        return extract_content(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet_redacted(&text, api_key)));
+                        return extract_reply(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet_redacted(&text, api_key)));
                     }
                     Err((partial, e)) => {
                         let detail = sanitize_detail(&format!("{e} io_kind={:?} os_error={:?}", e.kind(), e.raw_os_error()), api_key);
@@ -526,6 +537,9 @@ mod tests {
             extract_content(response).as_deref(),
             Some(r#"{"tool":"done","summary":"ok"}"#)
         );
+        let reply = extract_reply(response).unwrap();
+        assert_eq!(reply.reasoning, "thinking");
+        assert!(build_request_body("m", &[]).contains(r#""max_tokens":1024"#));
         let null_content = r#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#;
         assert_eq!(extract_content(null_content), None);
     }

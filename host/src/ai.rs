@@ -20,6 +20,7 @@ pub struct Config {
     pub model: String,
     pub max_steps: usize,
     pub timeout_secs: u64,
+    pub settle_secs: u64,
     pub save: Option<String>,
     pub replay: Option<String>,
     pub vision: bool,
@@ -55,11 +56,12 @@ pub struct Controls {
     pub pause: Arc<AtomicBool>,
     pub answer: Arc<Mutex<Option<String>>>,
     pub status: Arc<Mutex<String>>,
+    pub events: Arc<Mutex<Vec<String>>>,
 }
 
 impl Default for Controls {
     fn default() -> Self {
-        Controls { stop: Arc::new(AtomicBool::new(false)), pause: Arc::new(AtomicBool::new(false)), answer: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(String::new())) }
+        Controls { stop: Arc::new(AtomicBool::new(false)), pause: Arc::new(AtomicBool::new(false)), answer: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(String::new())), events: Arc::new(Mutex::new(Vec::new())) }
     }
 }
 
@@ -73,6 +75,17 @@ fn take_answer(controls: &Controls) -> Option<String> {
 fn clear_answer(controls: &Controls) { *controls.answer.lock().unwrap() = None; }
 pub fn set_status(controls: &Controls, text: &str) { *controls.status.lock().unwrap() = text.to_string(); eprintln!("AI status: {text}"); }
 pub fn status(controls: &Controls) -> String { controls.status.lock().unwrap().clone() }
+/// Live panel events: "thinking ..." / "tool ..." lines drained by serve.rs.
+pub fn push_event(controls: &Controls, kind: &str, text: &str) {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat: String = flat.chars().take(600).collect();
+    if flat.is_empty() { return; }
+    eprintln!("AI {kind}: {flat}");
+    let mut events = controls.events.lock().unwrap();
+    events.push(format!("{kind} {flat}"));
+    let excess = events.len().saturating_sub(50); if excess > 0 { events.drain(..excess); }
+}
+pub fn drain_events(controls: &Controls) -> Vec<String> { std::mem::take(&mut *controls.events.lock().unwrap()) }
 pub fn shared_controls() -> &'static Controls { SHARED_CONTROLS.get_or_init(Controls::default) }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,6 +139,11 @@ fn json_field(s: &str, field: &str) -> Option<String> {
 }
 
 pub fn parse_action(text: &str) -> Result<Action, String> {
+    // Reasoning models may inline <think>...</think> before the tool JSON.
+    let text = match (text.find("<think>"), text.find("</think>")) {
+        (Some(a), Some(b)) if b > a => &text[b + 8..],
+        _ => text,
+    };
     let mut candidates = Vec::<&str>::new();
     let bytes = text.as_bytes();
     let mut stack = Vec::<usize>::new();
@@ -141,6 +159,7 @@ pub fn parse_action(text: &str) -> Result<Action, String> {
         .rev()
         .find(|candidate| json_field(candidate, "tool").is_some())
         .copied()
+        .or_else(|| text.rfind("{\"tool\"").map(|s| &text[s..]))
         .or_else(|| text.find('{').and_then(|s| text.rfind('}').map(|e| &text[s..=e])))
         .ok_or("model response must contain a JSON tool call")?;
     let tool = json_field(json, "tool").ok_or("tool JSON requires a \"tool\" field")?;
@@ -520,6 +539,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     let mut task_actions = 0usize;
     let mut task_typed = false;
     let mut done_rejections = 0usize;
+    let mut parse_failures = 0usize;
     let mut terminal_answers = None;
 
     for step in 1..=config.max_steps {
@@ -564,7 +584,21 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         let wait_started = Instant::now();
         let mut last_wait_log = 0u64;
         let response = loop { if wait_started.elapsed().as_secs() >= last_wait_log + 10 { last_wait_log = wait_started.elapsed().as_secs(); set_status(&controls, &format!("step {step} waiting for LLM {}s (model {})", last_wait_log, config.model)); } if start.elapsed() >= timeout { let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (see AI LLM logs above)", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx].title); write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); return Err(summary); } if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); } while controls.pause.load(Ordering::Relaxed) { settle(m, 100, false); } if let Ok(response) = rx.try_recv() { break response.map_err(|e| format!("AI step {step}: {e}"))?; } settle(m, 50, false); };
-        let action = resolve_element(parse_action(&response).map_err(|e| format!("AI step {step}: {e}"))?, &targets)?;
+        if !response.reasoning.trim().is_empty() { push_event(&controls, "thinking", &response.reasoning); }
+        let response_text = response.content.clone();
+        let action = match parse_action(&response_text).and_then(|a| resolve_element(a, &targets)) {
+            Ok(action) => action,
+            Err(e) => {
+                parse_failures += 1;
+                push_event(&controls, "thinking", &format!("could not parse tool call ({e}); asking model to retry with short JSON"));
+                if parse_failures >= 3 { return Err(format!("AI step {step}: {e} (finish_reason={})", response.finish_reason)); }
+                history.push(ai_http::Message::text("assistant", response_text));
+                history.push(ai_http::Message::text("user", "Your last reply was truncated or not valid tool JSON. Reply with exactly one short JSON object only, e.g. {\"tool\":\"wait\",\"ms\":1000}. Keep any summary under 80 characters."));
+                prune_history(&mut history);
+                continue;
+            }
+        };
+        push_event(&controls, "tool", &replay_line(&action));
         match &action {
             Action::AssertText(text) => { if !tree.contains(text) { let failure = format!("assert_text failed: {text:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); } }
             Action::AssertElement(id) => { if !targets.get(id).is_some_and(|target| target.enabled) { let failure = format!("assert_element failed: {id:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); } }
@@ -595,7 +629,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                     write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
                     return Err(summary);
                 }
-                history.push(ai_http::Message::text("assistant", response));
+                history.push(ai_http::Message::text("assistant", response_text.clone()));
                 history.push(ai_http::Message::text("user", format!("Rejected: {reason}. Current task {}/{}: {}. Perform it now with real actions; do not output done until you see the result.", task_idx + 1, tasks.len(), tasks[task_idx].title)));
                 prune_history(&mut history);
                 executed += 1;
@@ -608,10 +642,17 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             _ => {}
         }
         if let Some((_path, file)) = save_file.as_mut() { writeln!(file, "{}", replay_line(&action)).map_err(|e| format!("cannot write AI replay: {e}"))?; }
-        history.push(ai_http::Message::text("assistant", response));
+        history.push(ai_http::Message::text("assistant", response_text.clone()));
         prune_history(&mut history);
         executed += 1;
-        if let Some(result) = execute(m, &action, settle)? {
+        let executed_result = execute(m, &action, settle)?;
+        if executed_result.is_none() && config.settle_secs > 0 {
+            // Let the app finish animating/loading before the next screenshot.
+            set_status(&controls, &format!("settling {}s after action", config.settle_secs));
+            let until = Instant::now() + Duration::from_secs(config.settle_secs.min(30));
+            while Instant::now() < until && !controls.stop.load(Ordering::Relaxed) { settle(m, 100, false); }
+        }
+        if let Some(result) = executed_result {
             println!("{result}");
             if let Action::AskUser(question) = &action {
                 clear_answer(&controls);
@@ -724,6 +765,18 @@ mod tests {
         assert!(matches!(parse_action(r#"text {"tool":"swipe","x1":1,"y1":2,"x2":3,"y2":4,"ms":500}"#), Ok(Action::Swipe(1.,2.,3.,4.,500))));
         assert!(parse_action(r#"{"tool":"type","text":"hello"}"#).is_ok());
         assert!(parse_action(r#"{"tool":"unknown"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_truncated_and_thinking_tool_calls() {
+        let truncated = r#"{"tool":"done","summary":"Contacts open: CONTACTS header, + NEW, list (Alexander Jones, Ava Taylor, Emma"#;
+        assert!(matches!(parse_action(truncated), Ok(Action::Done(s)) if s.contains("Contacts open")));
+        assert!(matches!(parse_action("<think>tap add</think>{\"tool\":\"tap\",\"x\":10,\"y\":20}"), Ok(Action::Tap(10., 20.))));
+        let controls = Controls::default();
+        push_event(&controls, "thinking", "line one\nline two");
+        push_event(&controls, "tool", "{\"tool\":\"wait\"}");
+        assert_eq!(drain_events(&controls), vec!["thinking line one line two".to_string(), "tool {\"tool\":\"wait\"}".to_string()]);
+        assert!(drain_events(&controls).is_empty());
     }
 
     #[test]

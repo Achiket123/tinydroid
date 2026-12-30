@@ -127,6 +127,9 @@ impl Serve {
             for _ in 0..200 { if !n.flow() { break; } if !n.up && !n.hello() { break; } if n.up || n.out.is_empty() && n.inp.is_empty() && { std::thread::sleep(std::time::Duration::from_millis(1)); false } { break; } }
             if n.up { self.c = Some(n); }
         }
+        for event in crate::ai::drain_events(crate::ai::shared_controls()) {
+            if let Some(c) = &mut self.c { if c.up { c.send(1, format!("ai-{event}").as_bytes()); c.send(1, format!("ai-transcript {event}").as_bytes()); } }
+        }
         let ai_status = crate::ai::status(crate::ai::shared_controls());
         if ai_status != self.ai_status && !ai_status.is_empty() {
             self.ai_status = ai_status.clone();
