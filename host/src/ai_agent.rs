@@ -374,6 +374,21 @@ mod tests {
         drop(m);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test] fn guest_and_libsql_sqlite_copies_both_link() {
+        // Regression: guest SQLite symbols are renamed guest_sqlite3_* in
+        // core/build.rs. With plain names the linker kept only libSQL's
+        // copy and guest database opens bound to the host OS VFS, failing
+        // SQLITE_CANTOPEN on /data/... paths. Both copies must resolve in
+        // this binary, which links libSQL (above) and tinydroid-core.
+        extern "C" {
+            #[link_name = "guest_sqlite3_libversion"]
+            fn guest_libversion() -> *const std::ffi::c_char;
+            fn sqlite3_libversion() -> *const std::ffi::c_char;
+        }
+        let guest = unsafe { std::ffi::CStr::from_ptr(guest_libversion()) }.to_string_lossy().into_owned();
+        let host = unsafe { std::ffi::CStr::from_ptr(sqlite3_libversion()) }.to_string_lossy().into_owned();
+        assert!(!guest.is_empty() && !host.is_empty(), "guest={guest} host={host}");
+    }
     #[test] fn task_from_goal() { assert_eq!(Task::from_goal("x")[0].max_retries, 1); let t = Task::from_goal("open app then tap add; save"); assert_eq!(t.len(), 3); assert_eq!(t[1].title, "tap add"); }
     #[test] fn crud_goal_splits_into_four_verified_tasks() {
         let t = Task::from_goal("Open the Contacts manager App and test the CRUD operations plz");

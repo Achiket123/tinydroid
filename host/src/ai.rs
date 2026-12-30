@@ -871,11 +871,52 @@ struct ResumeState {
     done_rejections: usize,
     parse_failures: usize,
     elapsed_ms: u64,
+    // Last sent keyframe, so the first step after an app-launch re-exec
+    // compares against the launcher screen instead of logging "first".
+    // Empty when no screen was sent yet (or an old state file).
+    watcher_signature: Vec<u8>,
+    watcher_tiles: Vec<TileCell>,
+    watcher_tile_hash: String,
+    watcher_tree_hash: String,
+    watcher_ocr_hash: String,
+    ocr_warned: bool,
 }
+fn hex_encode(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 { return None; }
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect()
+}
+
 impl ResumeState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(goal_hash: String, next_step: usize, task_idx: usize, executed: usize, task_actions: usize, task_typed: bool, done_rejections: usize, parse_failures: usize, elapsed_ms: u64, last_sent: Option<&LastSentScreen>, ocr_warned: bool) -> Self {
+        let mut state = Self { goal_hash, next_step, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, elapsed_ms, ocr_warned, ..Default::default() };
+        if let Some(last) = last_sent {
+            state.watcher_signature = last.signature.clone();
+            state.watcher_tiles = last.tiles.cells.clone();
+            state.watcher_tile_hash = last.tiles.hash.clone();
+            state.watcher_tree_hash = last.tree_hash.clone();
+            state.watcher_ocr_hash = last.ocr_hash.clone().unwrap_or_default();
+        }
+        state
+    }
+    fn last_sent(&self) -> Option<LastSentScreen> {
+        if self.watcher_signature.len() != 32 * 32 || self.watcher_tiles.len() != TILE_COLS * TILE_ROWS { return None; }
+        Some(LastSentScreen {
+            signature: self.watcher_signature.clone(),
+            tiles: TileSignature { cells: self.watcher_tiles.clone(), hash: self.watcher_tile_hash.clone() },
+            tree_hash: self.watcher_tree_hash.clone(),
+            // Full OCR text is not persisted; the hash still lets the next
+            // step tell whether OCR text changed after the re-exec.
+            ocr: None,
+            ocr_hash: (!self.watcher_ocr_hash.is_empty()).then(|| self.watcher_ocr_hash.clone()),
+        })
+    }
     fn encode(&self) -> String {
-        format!("goal_hash={}\nnext_step={}\ntask_idx={}\nexecuted={}\ntask_actions={}\ntask_typed={}\ndone_rejections={}\nparse_failures={}\nelapsed_ms={}\n",
-            self.goal_hash, self.next_step, self.task_idx, self.executed, self.task_actions, self.task_typed as u8, self.done_rejections, self.parse_failures, self.elapsed_ms)
+        let tiles: Vec<u8> = self.watcher_tiles.iter().flat_map(|c| [c.mean, c.edge, c.contrast]).collect();
+        format!("goal_hash={}\nnext_step={}\ntask_idx={}\nexecuted={}\ntask_actions={}\ntask_typed={}\ndone_rejections={}\nparse_failures={}\nelapsed_ms={}\nwatcher_signature={}\nwatcher_tiles={}\nwatcher_tile_hash={}\nwatcher_tree_hash={}\nwatcher_ocr_hash={}\nocr_warned={}\n",
+            self.goal_hash, self.next_step, self.task_idx, self.executed, self.task_actions, self.task_typed as u8, self.done_rejections, self.parse_failures, self.elapsed_ms,
+            hex_encode(&self.watcher_signature), hex_encode(&tiles), self.watcher_tile_hash, self.watcher_tree_hash, self.watcher_ocr_hash, self.ocr_warned as u8)
     }
     fn decode(text: &str) -> Option<Self> {
         let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|v| v.trim().to_string());
@@ -889,6 +930,12 @@ impl ResumeState {
             done_rejections: get("done_rejections")?.parse().ok()?,
             parse_failures: get("parse_failures")?.parse().ok()?,
             elapsed_ms: get("elapsed_ms")?.parse().ok()?,
+            watcher_signature: get("watcher_signature").and_then(|v| hex_decode(&v)).unwrap_or_default(),
+            watcher_tiles: get("watcher_tiles").and_then(|v| hex_decode(&v)).unwrap_or_default().chunks_exact(3).map(|c| TileCell { mean: c[0], edge: c[1], contrast: c[2] }).collect(),
+            watcher_tile_hash: get("watcher_tile_hash").unwrap_or_default(),
+            watcher_tree_hash: get("watcher_tree_hash").unwrap_or_default(),
+            watcher_ocr_hash: get("watcher_ocr_hash").unwrap_or_default(),
+            ocr_warned: get("ocr_warned").is_some_and(|v| v == "1"),
         })
     }
 }
@@ -975,6 +1022,7 @@ struct LastSentScreen {
     tiles: TileSignature,
     tree_hash: String,
     ocr: Option<OcrResult>,
+    ocr_hash: Option<String>,
 }
 
 fn run_ocr_on_frame(config: &Config, pixels: &[u32], width: usize, height: usize, warned: &mut bool) -> Result<OcrOutcome, String> {
@@ -1126,8 +1174,8 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     let mut assertions = Vec::<String>::new();
     let mut executed = resumed.as_ref().map(|st| st.executed).unwrap_or(0);
     let mut last_llm: Option<Instant> = None;
-    let mut last_sent: Option<LastSentScreen> = None;
-    let mut ocr_warned = false;
+    let mut last_sent: Option<LastSentScreen> = resumed.as_ref().and_then(|st| st.last_sent());
+    let mut ocr_warned = resumed.as_ref().is_some_and(|st| st.ocr_warned);
     let mut ocr_unavailable_cached: Option<String> = None;
     let mut task_actions = resumed.as_ref().map(|st| st.task_actions).unwrap_or(0);
     let mut task_typed = resumed.as_ref().map(|st| st.task_typed).unwrap_or(false);
@@ -1185,8 +1233,8 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                     }
                     outcome
                 };
-                let ocr_changed = match (last_sent.as_ref().and_then(|prev| prev.ocr.as_ref()), ocr_outcome.result()) {
-                    (Some(previous), Some(current)) => Some(previous.hash != current.hash),
+                let ocr_changed = match (last_sent.as_ref().and_then(|prev| prev.ocr_hash.as_ref()), ocr_outcome.result()) {
+                    (Some(previous), Some(current)) => Some(previous != &current.hash),
                     _ => None,
                 };
                 let importance = decide_importance(
@@ -1249,6 +1297,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                     signature: captured.signature.clone(),
                     tiles: captured.tiles.clone(),
                     tree_hash: tree_fp.hash.clone(),
+                    ocr_hash: current_ocr.as_ref().map(|ocr| ocr.hash.clone()),
                     ocr: current_ocr.clone(),
                 });
                 current_frame = Some((captured.clean_pixels.clone(), captured.width, captured.height));
@@ -1390,7 +1439,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         executed += 1;
         // If this action Opens another app, become_ re-execs the process;
         // the next process resumes at step+1 on the same task from here.
-        save_resume_state(&state_path, &ResumeState { goal_hash: hash_text(goal), next_step: step + 1, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, elapsed_ms: start.elapsed().as_millis() as u64 });
+        save_resume_state(&state_path, &ResumeState::new(hash_text(goal), step + 1, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, start.elapsed().as_millis() as u64, last_sent.as_ref(), ocr_warned));
         let executed_result = execute(m, &action, settle)?;
         if executed_result.is_none() && config.watcher_enabled {
             // No fixed settle: the watcher samples frames at the next
@@ -1463,7 +1512,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 if task_idx + 1 < tasks.len() {
                     task_idx += 1;
                     task_actions = 0; task_typed = false; done_rejections = 0;
-                    save_resume_state(&state_path, &ResumeState { goal_hash: hash_text(goal), next_step: step + 1, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, elapsed_ms: start.elapsed().as_millis() as u64 });
+                    save_resume_state(&state_path, &ResumeState::new(hash_text(goal), step + 1, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, start.elapsed().as_millis() as u64, last_sent.as_ref(), ocr_warned));
                     set_status(&controls, &format!("task {}/{}: {}", task_idx + 1, tasks.len(), tasks[task_idx].title));
                     history.push(ai_http::Message::text("user", format!("Passed. Task {}/{}: {}. Perform it; done only with observed evidence.", task_idx + 1, tasks.len(), tasks[task_idx].title)));
                     continue;
@@ -1749,9 +1798,31 @@ mod tests {
 
     #[test]
     fn resume_state_round_trips_step_and_task() {
-        let st = ResumeState { goal_hash: "abc123".into(), next_step: 2, task_idx: 0, executed: 1, task_actions: 1, task_typed: false, done_rejections: 0, parse_failures: 1, elapsed_ms: 4200 };
+        let st = ResumeState { goal_hash: "abc123".into(), next_step: 2, task_idx: 0, executed: 1, task_actions: 1, task_typed: false, done_rejections: 0, parse_failures: 1, elapsed_ms: 4200, ..Default::default() };
         assert_eq!(ResumeState::decode(&st.encode()), Some(st));
         assert!(ResumeState::decode("garbage").is_none());
+        // Old state files without watcher fields still decode, with no
+        // last-sent screen to compare against.
+        let old = ResumeState::decode("goal_hash=abc123\nnext_step=2\ntask_idx=0\nexecuted=1\ntask_actions=1\ntask_typed=0\ndone_rejections=0\nparse_failures=1\nelapsed_ms=4200\n").unwrap();
+        assert!(old.last_sent().is_none());
+        // Watcher state survives the app-launch re-exec: signature, tiles,
+        // tree hash and OCR hash round-trip into a last-sent screen.
+        let last = LastSentScreen {
+            signature: vec![7; 32 * 32],
+            tiles: TileSignature { cells: vec![TileCell { mean: 10, edge: 20, contrast: 30 }; TILE_COLS * TILE_ROWS], hash: "tilehash".into() },
+            tree_hash: "treehash".into(),
+            ocr: None,
+            ocr_hash: Some("ocrhash".into()),
+        };
+        let st = ResumeState::new("abc123".into(), 2, 0, 1, 1, false, 0, 1, 4200, Some(&last), true);
+        let back = ResumeState::decode(&st.encode()).unwrap();
+        assert_eq!(back, st);
+        let restored = back.last_sent().unwrap();
+        assert_eq!(restored.signature, last.signature);
+        assert_eq!(restored.tiles, last.tiles);
+        assert_eq!(restored.tree_hash, "treehash");
+        assert_eq!(restored.ocr_hash.as_deref(), Some("ocrhash"));
+        assert!(back.ocr_warned);
         assert_eq!(CAPTURE_TIMEOUT_SECS, 10);
     }
 

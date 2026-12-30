@@ -26,50 +26,99 @@ struct Io { ver: c_int, close: unsafe extern "C" fn(*mut File) -> c_int, read: u
 #[repr(C)]
 struct File { io: *const Io, h: u32, level: c_int, id: u64, name: *mut c_char, /* gone when it is closed */ temp: bool, /* a journal: counted in JOURNALS */ journal: bool, /* has the index of the log, and the locks of it that it holds */ shm: bool, reads: u8, writes: u8 }
 #[allow(non_camel_case_types)] type sq = *mut c_void;
+// The guest SQLite copy is compiled with every symbol renamed to
+// guest_sqlite3_* (core/build.rs): libSQL links its own SQLite into the
+// same binary, and with plain names the linker keeps only libSQL's copy,
+// so guest opens would use the host OS VFS and fail SQLITE_CANTOPEN on
+// /data/... paths. link_name keeps these calls on the guest copy.
 extern "C" {
+    #[link_name = "guest_sqlite3_vfs_register"]
     fn sqlite3_vfs_register(v: *mut Vfs, def: c_int) -> c_int;
+    #[link_name = "guest_sqlite3_open_v2"]
     fn sqlite3_open_v2(f: *const c_char, db: *mut sq, fl: c_int, vfs: *const c_char) -> c_int;
+    #[link_name = "guest_sqlite3_close_v2"]
     fn sqlite3_close_v2(db: sq) -> c_int;
+    #[link_name = "guest_sqlite3_extended_errcode"]
     fn sqlite3_extended_errcode(db: sq) -> c_int;
+    #[link_name = "guest_sqlite3_extended_result_codes"]
     fn sqlite3_extended_result_codes(db: sq, on: c_int) -> c_int;
+    #[link_name = "guest_sqlite3_errmsg"]
     fn sqlite3_errmsg(db: sq) -> *const c_char;
+    #[link_name = "guest_sqlite3_prepare16_v2"]
     fn sqlite3_prepare16_v2(db: sq, sql: *const u16, n: c_int, st: *mut sq, tail: *mut *const c_void) -> c_int;
+    #[link_name = "guest_sqlite3_step"]
     fn sqlite3_step(st: sq) -> c_int;
+    #[link_name = "guest_sqlite3_reset"]
     fn sqlite3_reset(st: sq) -> c_int;
+    #[link_name = "guest_sqlite3_stmt_busy"]
     fn sqlite3_stmt_busy(st: sq) -> c_int;
+    #[link_name = "guest_sqlite3_clear_bindings"]
     fn sqlite3_clear_bindings(st: sq) -> c_int;
+    #[link_name = "guest_sqlite3_finalize"]
     fn sqlite3_finalize(st: sq) -> c_int;
+    #[link_name = "guest_sqlite3_stmt_readonly"]
     fn sqlite3_stmt_readonly(st: sq) -> c_int;
+    #[link_name = "guest_sqlite3_bind_parameter_count"]
     fn sqlite3_bind_parameter_count(st: sq) -> c_int;
+    #[link_name = "guest_sqlite3_bind_null"]
     fn sqlite3_bind_null(st: sq, i: c_int) -> c_int;
+    #[link_name = "guest_sqlite3_bind_int64"]
     fn sqlite3_bind_int64(st: sq, i: c_int, v: i64) -> c_int;
+    #[link_name = "guest_sqlite3_bind_double"]
     fn sqlite3_bind_double(st: sq, i: c_int, v: f64) -> c_int;
+    #[link_name = "guest_sqlite3_bind_text16"]
     fn sqlite3_bind_text16(st: sq, i: c_int, p: *const u16, n: c_int, d: isize) -> c_int;
+    #[link_name = "guest_sqlite3_bind_blob"]
     fn sqlite3_bind_blob(st: sq, i: c_int, p: *const u8, n: c_int, d: isize) -> c_int;
+    #[link_name = "guest_sqlite3_column_count"]
     fn sqlite3_column_count(st: sq) -> c_int;
+    #[link_name = "guest_sqlite3_column_name16"]
     fn sqlite3_column_name16(st: sq, i: c_int) -> *const u16;
+    #[link_name = "guest_sqlite3_column_type"]
     fn sqlite3_column_type(st: sq, i: c_int) -> c_int;
+    #[link_name = "guest_sqlite3_column_int64"]
     fn sqlite3_column_int64(st: sq, i: c_int) -> i64;
+    #[link_name = "guest_sqlite3_column_double"]
     fn sqlite3_column_double(st: sq, i: c_int) -> f64;
+    #[link_name = "guest_sqlite3_column_text"]
     fn sqlite3_column_text(st: sq, i: c_int) -> *const u8;
+    #[link_name = "guest_sqlite3_column_blob"]
     fn sqlite3_column_blob(st: sq, i: c_int) -> *const u8;
+    #[link_name = "guest_sqlite3_column_bytes"]
     fn sqlite3_column_bytes(st: sq, i: c_int) -> c_int;
+    #[link_name = "guest_sqlite3_changes"]
     fn sqlite3_changes(db: sq) -> c_int;
+    #[link_name = "guest_sqlite3_last_insert_rowid"]
     fn sqlite3_last_insert_rowid(db: sq) -> i64;
+    #[link_name = "guest_sqlite3_create_collation"]
     fn sqlite3_create_collation(db: sq, n: *const c_char, enc: c_int, a: *mut c_void, f: Option<unsafe extern "C" fn(*mut c_void, c_int, *const u8, c_int, *const u8) -> c_int>) -> c_int;
+    #[link_name = "guest_sqlite3_create_function_v2"]
     fn sqlite3_create_function_v2(db: sq, n: *const c_char, args: c_int, enc: c_int, a: *mut c_void, f: Option<unsafe extern "C" fn(sq, c_int, *mut sq)>, step: usize, last: usize, gone: usize) -> c_int;
+    #[link_name = "guest_sqlite3_value_text16"]
     fn sqlite3_value_text16(v: sq) -> *const u16;
+    #[link_name = "guest_sqlite3_value_bytes16"]
     fn sqlite3_value_bytes16(v: sq) -> c_int;
+    #[link_name = "guest_sqlite3_get_auxdata"]
     fn sqlite3_get_auxdata(c: sq, n: c_int) -> *mut c_void;
+    #[link_name = "guest_sqlite3_set_auxdata"]
     fn sqlite3_set_auxdata(c: sq, n: c_int, p: *mut c_void, gone: Option<unsafe extern "C" fn(*mut c_void)>);
+    #[link_name = "guest_sqlite3_result_int"]
     fn sqlite3_result_int(c: sq, v: c_int);
+    #[link_name = "guest_sqlite3_result_error"]
     fn sqlite3_result_error(c: sq, m: *const c_char, n: c_int);
+    #[link_name = "guest_sqlite3_release_memory"]
     fn sqlite3_release_memory(n: c_int) -> c_int;
+    #[link_name = "guest_sqlite3_file_control"]
     fn sqlite3_file_control(db: sq, name: *const c_char, op: c_int, x: *mut c_void) -> c_int;
+    #[link_name = "guest_sqlite3_progress_handler"]
     fn sqlite3_progress_handler(db: sq, n: c_int, f: Option<unsafe extern "C" fn(*mut c_void) -> c_int>, a: *mut c_void);
+    #[link_name = "guest_sqlite3_busy_handler"]
     fn sqlite3_busy_handler(db: sq, f: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>, a: *mut c_void) -> c_int;
+    #[link_name = "guest_sqlite3_db_readonly"]
     fn sqlite3_db_readonly(db: sq, name: *const c_char) -> c_int;
+    #[link_name = "guest_sqlite3_sql"]
     fn sqlite3_sql(st: sq) -> *const c_char;
+    #[link_name = "guest_sqlite3_test_control"]
     fn sqlite3_test_control(op: c_int, ...) -> c_int;
 }
 // ---- files ----
@@ -578,6 +627,15 @@ pub fn register(n: &mut Nats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // FILES/HOST are process globals the guest VFS reads; serialize tests.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct TestHost;
+    impl Host for TestHost {
+        fn now(&self) -> u64 { 0 }
+        fn wall_ms(&self) -> i64 { 1_700_000_000_000 }
+        fn log(&mut self, _prio: i32, _tag: &str, _msg: &str) {}
+        fn random(&mut self, b: &mut [u8]) { b.fill(42); }
+    }
     /// A disk on which a virus scanner has every file for a moment: whoever could come back is told to do so.
     struct Scanned { of: MemFs, who: Option<u32> }
     impl Fs for Scanned {
@@ -600,6 +658,7 @@ mod tests {
     /// The end of a transaction deletes the journal, and that cannot be asked for again: it waits instead of failing.
     #[test]
     fn a_journal_that_somebody_looks_at() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut f = Files::new(Box::new(Scanned { of: MemFs::new(), who: None }));
         unsafe { FILES = &mut f; }
         for n in [c"/a.db-journal", c"/a.db-wal"] {
@@ -611,5 +670,59 @@ mod tests {
             assert!(f.fs.stat(p, true).is_err());
         }
         unsafe { FILES = std::ptr::null_mut(); }
+    }
+    /// Regression: libSQL links its own SQLite into the host binary. With
+    /// plain sqlite3_* names the linker kept only libSQL's copy and guest
+    /// opens used the host OS VFS, failing SQLITE_CANTOPEN for a new
+    /// database under /data/user/0/<pkg>/databases/. The guest copy is
+    /// renamed guest_sqlite3_* (core/build.rs); opening a new database in
+    /// an existing databases directory must create the file through the
+    /// guest VFS, and the data must survive a reopen.
+    #[test]
+    fn guest_vfs_creates_new_database() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let mut f = Files::new(Box::new(MemFs::new()));
+        for d in ["/data", "/data/user", "/data/user/0", "/data/user/0/com.example.app", "/data/user/0/com.example.app/databases"] {
+            f.fs.mkdir(d).unwrap();
+        }
+        let mut host: Box<dyn Host> = Box::new(TestHost);
+        unsafe { FILES = &mut f; HOST = &mut host; }
+        assert_eq!(guest_sqlite3_os_init(), 0);
+        let db_path = c"/data/user/0/com.example.app/databases/contacts_manager.db";
+        let open = |flags: c_int| {
+            let mut db: sq = std::ptr::null_mut();
+            let r = unsafe { sqlite3_open_v2(db_path.as_ptr(), &mut db, flags, std::ptr::null()) };
+            (r, db)
+        };
+        // Read-only open of a missing database still fails CANTOPEN.
+        let (r, db) = open(1);
+        assert_eq!(r, 14, "read-only open of missing db");
+        if !db.is_null() { unsafe { sqlite3_close_v2(db); } }
+        assert!(f.fs.stat(db_path.to_str().unwrap(), true).is_err());
+        // READWRITE|CREATE (what nativeOpen passes for CREATE_IF_NECESSARY)
+        // creates the file in the guest filesystem.
+        let (r, db) = open(6);
+        assert_eq!(r, 0, "create open: {}", unsafe { path(sqlite3_errmsg(db)) });
+        let exec = |db: sq, sql: &str| {
+            let wide: Vec<u16> = sql.encode_utf16().collect();
+            let mut st: sq = std::ptr::null_mut();
+            assert_eq!(unsafe { sqlite3_prepare16_v2(db, wide.as_ptr(), wide.len() as c_int * 2, &mut st, std::ptr::null_mut()) }, 0, "prepare {sql}");
+            let r = unsafe { sqlite3_step(st) };
+            assert!(r == 100 || r == 101, "step {sql}: {r}");
+            let value = if r == 100 { unsafe { sqlite3_column_int64(st, 0) } } else { 0 };
+            unsafe { sqlite3_finalize(st); }
+            value
+        };
+        exec(db, "CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT)");
+        exec(db, "INSERT INTO contacts (name) VALUES ('TinyTest')");
+        assert_eq!(exec(db, "SELECT count(*) FROM contacts"), 1);
+        unsafe { sqlite3_close_v2(db); }
+        assert!(f.fs.stat(db_path.to_str().unwrap(), true).is_ok_and(|s| s.size > 0), "db file created in guest fs");
+        // Reopen read/write without CREATE: existing data is still there.
+        let (r, db) = open(2);
+        assert_eq!(r, 0, "reopen");
+        assert_eq!(exec(db, "SELECT count(*) FROM contacts WHERE name = 'TinyTest'"), 1);
+        unsafe { sqlite3_close_v2(db); }
+        unsafe { FILES = std::ptr::null_mut(); HOST = std::ptr::null_mut(); }
     }
 }
