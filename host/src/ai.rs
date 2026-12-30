@@ -26,6 +26,24 @@ pub struct Config {
     pub report: Option<String>,
     pub screenshot_dir: String,
     pub controls: Controls,
+    pub run_signal: Option<Arc<Mutex<RunSignal>>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunSignal {
+    pub crash: Option<String>,
+    pub foreground_package_expected: Option<String>,
+    pub foreground_package_seen: Option<String>,
+}
+
+impl RunSignal {
+    pub fn new() -> Self {
+        RunSignal {
+            crash: None,
+            foreground_package_expected: None,
+            foreground_package_seen: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -45,10 +63,14 @@ pub fn stop(controls: &Controls) { controls.stop.store(true, Ordering::Relaxed);
 pub fn pause(controls: &Controls) { controls.pause.store(true, Ordering::Relaxed); }
 pub fn resume(controls: &Controls) { controls.pause.store(false, Ordering::Relaxed); }
 pub fn answer(controls: &Controls, text: &str) { *controls.answer.lock().unwrap() = Some(text.to_string()); }
+fn take_answer(controls: &Controls) -> Option<String> {
+    controls.answer.lock().unwrap().take().filter(|answer| !answer.trim().is_empty())
+}
+fn clear_answer(controls: &Controls) { *controls.answer.lock().unwrap() = None; }
 pub fn shared_controls() -> &'static Controls { SHARED_CONTROLS.get_or_init(Controls::default) }
 
-#[derive(Clone, Debug)]
-pub enum Action {
+#[derive(Clone, Debug, PartialEq)]
+enum Action {
     Tap(f32, f32),
     TapElement(String),
     LongPress(f32, f32, u64),
@@ -83,7 +105,13 @@ fn json_field(s: &str, field: &str) -> Option<String> {
         let mut chars = raw.chars();
         while let Some(c) = chars.next() {
             if c != '\\' { out.push(c); continue; }
-            match chars.next() { Some('"') => out.push('"'), Some('\\') => out.push('\\'), Some('n') => out.push('\n'), Some(c) => out.push(c), None => {} }
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some(c) => out.push(c),
+                None => {},
+            }
         }
         return Some(out);
     }
@@ -99,7 +127,7 @@ pub fn parse_action(text: &str) -> Result<Action, String> {
         match bytes[i] {
             b'{' => stack.push(i),
             b'}' => if let Some(s) = stack.pop() { candidates.push(&text[s..=i]); }
-            _ => {}
+            _ => {},
         }
     }
     let json = candidates
@@ -153,11 +181,7 @@ fn view_targets(tree: &str) -> HashMap<String, ViewTarget> {
         );
         let flags = fields.next()?;
         if right <= left || bottom <= top { return None; }
-        Some((id.to_string(), ViewTarget {
-            left, top, right, bottom,
-            enabled: flags.contains('e'),
-            clickable: flags.contains('c'),
-        }))
+        Some((id.to_string(), ViewTarget { left, top, right, bottom, enabled: flags.contains('e'), clickable: flags.contains('c') }))
     }).collect()
 }
 
@@ -186,9 +210,7 @@ fn overlay_clickables(width: usize, height: usize, pixels: &mut [u32], tree: &st
     ];
     let color = |r: u32, g: u32, b: u32| 0xff00_0000 | (b << 16) | (g << 8) | r;
     let set = |pixels: &mut [u32], x: usize, y: usize, c: u32| {
-        if x < width && y < height {
-            if let Some(pixel) = pixels.get_mut(y * width + x) { *pixel = c; }
-        }
+        if x < width && y < height { if let Some(pixel) = pixels.get_mut(y * width + x) { *pixel = c; } }
     };
     for (id, target) in view_targets(tree).iter().filter(|(_, t)| t.enabled && t.clickable) {
         let left = (target.left.floor() as i32).clamp(0, width as i32 - 1) as usize;
@@ -197,14 +219,8 @@ fn overlay_clickables(width: usize, height: usize, pixels: &mut [u32], tree: &st
         let bottom = (target.bottom.ceil() as i32).clamp(0, height as i32 - 1) as usize;
         if right <= left || bottom <= top { continue; }
         let edge = color(0, 255, 255);
-        for x in left..=right {
-            set(pixels, x, top, edge);
-            set(pixels, x, bottom, edge);
-        }
-        for y in top..=bottom {
-            set(pixels, left, y, edge);
-            set(pixels, right, y, edge);
-        }
+        for x in left..=right { set(pixels, x, top, edge); set(pixels, x, bottom, edge); }
+        for y in top..=bottom { set(pixels, left, y, edge); set(pixels, right, y, edge); }
         let label = id.bytes().filter_map(|b| (b as char).to_digit(10)).collect::<Vec<_>>();
         let label_w = label.len() * 6 + 2;
         let label_h = 9;
@@ -216,9 +232,7 @@ fn overlay_clickables(width: usize, height: usize, pixels: &mut [u32], tree: &st
         for (d, digit) in label.iter().enumerate() {
             for (row, pattern) in DIGITS[*digit as usize].iter().enumerate() {
                 for col in 0..5 {
-                    if pattern & (1 << (4 - col)) != 0 {
-                        set(pixels, lx + 1 + d * 6 + col, ly + 1 + row, color(255, 255, 255));
-                    }
+                    if pattern & (1 << (4 - col)) != 0 { set(pixels, lx + 1 + d * 6 + col, ly + 1 + row, color(255, 255, 255)); }
                 }
             }
         }
@@ -233,13 +247,7 @@ pub fn execute(m: &mut Machine, action: &Action, settle: &mut impl FnMut(&mut Ma
     match action {
         Action::Tap(x, y) => { let (x, y) = clamp(*x, *y, m); let mut r = m.robot()?; r.touch(0, x, y); drop(r); settle(m, 60, false); let mut r = m.robot()?; r.touch(1, x, y); settle(m, 300, false); }
         Action::LongPress(x, y, ms) => { let (x, y) = clamp(*x, *y, m); let mut r = m.robot()?; r.touch(0, x, y); drop(r); settle(m, (*ms).min(10_000), false); let mut r = m.robot()?; r.touch(1, x, y); settle(m, 300, false); }
-        Action::Swipe(x1, y1, x2, y2, ms) => {
-            let (x1, y1) = clamp(*x1, *y1, m); let (x2, y2) = clamp(*x2, *y2, m);
-            let n = ((*ms).max(50) / 16).clamp(1, 400) as i32;
-            let mut r = m.robot()?; r.touch(0, x1, y1); drop(r);
-            for k in 1..=n { settle(m, 16, false); let t = k as f32 / n as f32; let mut r = m.robot()?; r.touch(2, x1 + (x2-x1)*t, y1+(y2-y1)*t); }
-            let mut r = m.robot()?; r.touch(1, x2, y2); settle(m, 300, false);
-        }
+        Action::Swipe(x1, y1, x2, y2, ms) => { let (x1, y1) = clamp(*x1, *y1, m); let (x2, y2) = clamp(*x2, *y2, m); let n = ((*ms).max(50) / 16).clamp(1, 400) as i32; let mut r = m.robot()?; r.touch(0, x1, y1); drop(r); for k in 1..=n { settle(m, 16, false); let t = k as f32 / n as f32; let mut r = m.robot()?; r.touch(2, x1 + (x2-x1)*t, y1+(y2-y1)*t); } let mut r = m.robot()?; r.touch(1, x2, y2); settle(m, 300, false); }
         Action::Type(text) => { let mut r = m.robot()?; r.text(text); settle(m, 100, false); }
         Action::Key(code) => { let mut r = m.robot()?; r.key(0, *code); r.key(1, *code); settle(m, 100, false); }
         Action::Wait(ms) => settle(m, (*ms).min(10_000), false),
@@ -251,9 +259,7 @@ pub fn execute(m: &mut Machine, action: &Action, settle: &mut impl FnMut(&mut Ma
     Ok(None)
 }
 
-fn replay_action(line: &str) -> Result<Action, String> {
-    parse_action(line)
-}
+fn replay_action(line: &str) -> Result<Action, String> { parse_action(line) }
 
 fn dotenv_key(contents: &str) -> Option<String> {
     contents.lines().find_map(|line| {
@@ -263,10 +269,7 @@ fn dotenv_key(contents: &str) -> Option<String> {
         if name.trim() != "TINYDROID_AI_KEY" { return None; }
         let value = value.trim();
         let value = match value.as_bytes().first().copied() {
-            Some(q @ (b'"' | b'\'')) => {
-                let end = value.as_bytes()[1..].iter().position(|b| *b == q)? + 1;
-                &value[1..end]
-            }
+            Some(q @ (b'"' | b'\'')) => { let end = value.as_bytes()[1..].iter().position(|b| *b == q)? + 1; &value[1..end] }
             _ => value.split('#').next().unwrap_or("").trim(),
         };
         (!value.is_empty()).then(|| value.to_string())
@@ -276,7 +279,7 @@ fn dotenv_key(contents: &str) -> Option<String> {
 fn api_key() -> Result<Option<String>, String> {
     match std::env::var("TINYDROID_AI_KEY") {
         Ok(key) => return Ok((!key.is_empty()).then_some(key)),
-        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotPresent) => {},
         Err(std::env::VarError::NotUnicode(_)) => return Err("TINYDROID_AI_KEY must be valid Unicode".into()),
     }
     let text = match std::fs::read_to_string(".env") {
@@ -290,9 +293,7 @@ fn api_key() -> Result<Option<String>, String> {
 fn capture_tree(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>) -> String {
     settle(m, 500, false);
     *view_buffer.borrow_mut() = String::new();
-    if let Ok(mut robot) = m.robot() {
-        robot.tell("Ltinydroid/Look;", "aiViews(Ljava/lang/String;)V", "");
-    }
+    if let Ok(mut robot) = m.robot() { robot.tell("Ltinydroid/Look;", "aiViews(Ljava/lang/String;)V", ""); }
     settle(m, 100, false);
     std::mem::take(&mut *view_buffer.borrow_mut())
 }
@@ -300,31 +301,20 @@ fn capture_tree(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool
 fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), tree: &str) -> Option<(usize, usize, Vec<u8>)> {
     settle(m, 100, false);
     let end = Instant::now() + Duration::from_secs(2);
-    let mut pixels = loop {
-        if let Some(p) = m.grab() { break p; }
-        if Instant::now() >= end { return None; }
-        settle(m, 10, false);
-    };
+    let mut pixels = loop { if let Some(p) = m.grab() { break p; } if Instant::now() >= end { return None; } settle(m, 10, false); };
     let (w, h) = m.size();
     overlay_clickables(w as usize, h as usize, &mut pixels, tree);
     let jpeg = tinydroid_core::gfx::jpeg::encode(w as usize, h as usize, 70, &|x, y| pixels.get(y * w as usize + x).copied().unwrap_or(0));
     (!jpeg.is_empty()).then_some((w as usize, h as usize, jpeg))
 }
 
-fn json_escape(s: &str) -> String {
-    ai_http::json_string(s)
-}
+fn json_escape(s: &str) -> String { ai_http::json_string(s) }
 
 fn write_report(config: &Config, passed: bool, summary: &str, steps: usize, elapsed_ms: u64, failures: Vec<String>) {
     let Some(path) = &config.report else { return };
     let failure_json = failures.iter().map(|x| json_escape(x)).collect::<Vec<_>>().join(",");
-    let text = format!(
-        "{{\"passed\":{},\"summary\":{},\"steps\":{},\"elapsed_ms\":{},\"failures\":[{}]}}",
-        passed, json_escape(summary), steps, elapsed_ms, failure_json
-    );
-    if let Err(e) = std::fs::write(path, text) {
-        eprintln!("cannot write AI report {path}: {e}");
-    }
+    let text = format!("{{\"passed\":{},\"summary\":{},\"steps\":{},\"elapsed_ms\":{},\"failures\":[{}]}}", passed, json_escape(summary), steps, elapsed_ms, failure_json);
+    if let Err(e) = std::fs::write(path, text) { eprintln!("cannot write AI report {path}: {e}"); }
 }
 
 fn create_screenshot_run_dir(root: &str) -> Result<std::path::PathBuf, String> {
@@ -354,29 +344,15 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let action = replay_action(line)?;
             match &action {
-                Action::AssertText(text) => {
-                    let tree = capture_tree(m, settle, &view_buffer);
-                    if !tree.contains(text) { assertion_failures.push(format!("assert_text failed: {text:?}")); }
-                }
-                Action::AssertElement(id) => {
-                    let tree = capture_tree(m, settle, &view_buffer);
-                    if !view_targets(&tree).get(id).is_some_and(|target| target.enabled) { assertion_failures.push(format!("assert_element failed: {id:?}")); }
-                }
-                Action::AssertGone(id) => {
-                    let tree = capture_tree(m, settle, &view_buffer);
-                    if view_targets(&tree).get(id).is_some_and(|target| target.enabled) || tree.contains(id) { assertion_failures.push(format!("assert_gone failed: {id:?}")); }
-                }
-                _ => if let Some(result) = execute(m, &action, settle)? { println!("{result}"); }
-            }
+                Action::AssertText(text) => { let tree = capture_tree(m, settle, &view_buffer); if !tree.contains(text) { assertion_failures.push(format!("assert_text failed: {text:?}")); } }
+                Action::AssertElement(id) => { let tree = capture_tree(m, settle, &view_buffer); if !view_targets(&tree).get(id).is_some_and(|target| target.enabled) { assertion_failures.push(format!("assert_element failed: {id:?}")); } }
+                Action::AssertGone(id) => { let tree = capture_tree(m, settle, &view_buffer); if view_targets(&tree).get(id).is_some_and(|target| target.enabled) || tree.contains(id) { assertion_failures.push(format!("assert_gone failed: {id:?}")); } }
+                _ => if let Some(result) = execute(m, &action, settle)? { println!("{result}"); } }
         }
-        if assertion_failures.is_empty() {
-            write_report(config, true, "replay assertions passed", 0, 0, Vec::new());
-            println!("PASS: replay assertions passed");
-            return Ok(());
-        }
+        if assertion_failures.is_empty() { write_report(config, true, "replay assertions passed", 0, 0, Vec::new()); println!("PASS: replay assertions passed"); return Ok(()); }
         let summary = assertion_failures.join("; ");
         write_report(config, false, &summary, 0, 0, assertion_failures.clone());
-        return Err(format!("AI replay assertion failed: {summary}"));
+        return Err(format!("AI replay assertion failed: {summary}"))
     }
 
     let api_key = api_key()?;
@@ -394,51 +370,35 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         ai_http::Message::text("user", format!("Goal: {goal}")),
     ];
     let mut seen = std::collections::VecDeque::<String>::new();
-    let mut save_file = config.save.as_ref().map(|p| OpenOptions::new().create(true).write(true).truncate(true).open(p).map_err(|e| format!("cannot open AI replay {p}: {e}")).map(|f| (p.clone(), f))).transpose()?;
+    let mut save_file = config.save.as_ref().map(|p| {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(p)
+            .map(|f| (p.clone(), f))
+            .map_err(|e| format!("cannot open AI replay {p}: {e}"))
+    }).transpose()?;
     let mut assertions = Vec::<String>::new();
     let mut executed = 0usize;
+    let mut terminal_answers = None;
 
     for step in 1..=config.max_steps {
-        if controls.stop.load(Ordering::Relaxed) {
-            let summary = "AI run stopped";
-            write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]);
-            return Err(summary.into());
-        }
-        while controls.pause.load(Ordering::Relaxed) {
-            settle(m, 100, false);
-            if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); }
-        }
-        if start.elapsed() >= timeout {
-            let summary = "AI assistant timed out after 120 seconds";
-            write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]);
-            return Err(summary.into());
-        }
+        if controls.stop.load(Ordering::Relaxed) { let summary = "AI run stopped"; write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]); return Err(summary.into()); }
+        while controls.pause.load(Ordering::Relaxed) { settle(m, 100, false); if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); } }
+        if start.elapsed() >= timeout { let summary = "AI assistant timed out after 120 seconds"; write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]); return Err(summary.into()); }
         let tree = capture_tree(m, settle, &view_buffer);
         if tree.is_empty() && !config.vision { return Err("screen view-tree capture returned no elements".into()); }
         let (width, height) = m.size();
-        let screen = if tree.is_empty() {
-            format!("Current screen: {width}x{height} pixels. The view tree is unavailable. Use the screenshot only; no element IDs or clickable overlays are available. Choose coordinate-based actions.")
-        } else {
-            format!("Current screen: {width}x{height} pixels. Elements are tab-separated: id, left, top, right, bottom, flags, role, label. Password values are redacted. On the screenshot, cyan boxes with white number labels mark enabled clickable elements; the number is the element id. Prefer tap_element with that id.\n{tree}")
-        };
+        let screen = if tree.is_empty() { format!("Current screen: {width}x{height} pixels. The view tree is unavailable. Use the screenshot only; no element IDs or clickable overlays are available. Choose coordinate-based actions.") } else { format!("Current screen: {width}x{height} pixels. Elements are tab-separated: id, left, top, right, bottom, flags, role, label. Password values are redacted. On the screenshot, cyan boxes with white number labels mark enabled clickable elements; the number is the element id. Prefer tap_element with that id.\n{tree}") };
         let targets = view_targets(&tree);
         match capture_screenshot(m, settle, &tree) {
             Some((_sw, _sh, jpeg)) => {
                 let path = screenshot_run_dir.join(format!("step-{step:03}.jpg"));
                 std::fs::write(&path, &jpeg).map_err(|e| format!("cannot save AI screenshot {}: {e}", path.display()))?;
-                if config.vision {
-                history.push(ai_http::Message::with_image("user", screen, ai_http::b64(&jpeg)));
-                } else {
-                    history.push(ai_http::Message::text("user", screen));
-                }
+                if config.vision { history.push(ai_http::Message::with_image("user", screen, ai_http::b64(&jpeg))) } else { history.push(ai_http::Message::text("user", screen)); }
             }
-            None => {
-                if config.vision {
-                    return Err(format!("AI step {step}: view tree is unavailable and screenshot capture failed"));
-                }
-                eprintln!("AI step {step}: screenshot capture failed; sending view tree only");
-                history.push(ai_http::Message::text("user", screen));
-            }
+            None => { if config.vision { return Err(format!("AI step {step}: view tree is unavailable and screenshot capture failed")) } eprintln!("AI step {step}: screenshot capture failed; sending view tree only"); history.push(ai_http::Message::text("user", screen)); }
         }
         let endpoint = config.endpoint.clone();
         let model = config.model.clone();
@@ -447,72 +407,77 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         let vision = config.vision;
         let consent = config.consent_remote_screenshots;
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let result = ai_http::chat(&endpoint, &model, key.as_deref(), &request, vision, consent);
-            let _ = tx.send(result);
-        });
-        let response = loop {
-            if start.elapsed() >= timeout {
-                let summary = "AI assistant timed out after 120 seconds";
-                write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]);
-                return Err(summary.into());
-            }
-            if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); }
-            while controls.pause.load(Ordering::Relaxed) { settle(m, 100, false); }
-            if let Ok(response) = rx.try_recv() { break response.map_err(|e| format!("AI step {step}: {e}"))?; }
-            settle(m, 50, false);
-        };
+        std::thread::spawn(move || { let result = ai_http::chat(&endpoint, &model, key.as_deref(), &request, vision, consent); let _ = tx.send(result); });
+        let response = loop { if start.elapsed() >= timeout { let summary = "AI assistant timed out after 120 seconds"; write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]); return Err(summary.into()); } if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); } while controls.pause.load(Ordering::Relaxed) { settle(m, 100, false); } if let Ok(response) = rx.try_recv() { break response.map_err(|e| format!("AI step {step}: {e}"))?; } settle(m, 50, false); };
         let action = resolve_element(parse_action(&response).map_err(|e| format!("AI step {step}: {e}"))?, &targets)?;
         match &action {
-            Action::AssertText(text) => {
-                if !tree.contains(text) {
-                    let failure = format!("assert_text failed: {text:?}");
-                    assertions.push(failure.clone());
-                    write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone());
-                    return Err(failure);
-                }
-            }
-            Action::AssertElement(id) => {
-                if !targets.get(id).is_some_and(|target| target.enabled) {
-                    let failure = format!("assert_element failed: {id:?}");
-                    assertions.push(failure.clone());
-                    write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone());
-                    return Err(failure);
-                }
-            }
-            Action::AssertGone(id) => {
-                if targets.get(id).is_some_and(|target| target.enabled) || tree.contains(id) {
-                    let failure = format!("assert_gone failed: {id:?}");
-                    assertions.push(failure.clone());
-                    write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone());
-                    return Err(failure);
-                }
-            }
-            _ => {}
+            Action::AssertText(text) => { if !tree.contains(text) { let failure = format!("assert_text failed: {text:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); } }
+            Action::AssertElement(id) => { if !targets.get(id).is_some_and(|target| target.enabled) { let failure = format!("assert_element failed: {id:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); } }
+            Action::AssertGone(id) => { if targets.get(id).is_some_and(|target| target.enabled) || tree.contains(id) { let failure = format!("assert_gone failed: {id:?}"); assertions.push(failure.clone()); write_report(config, false, &failure, executed + 1, start.elapsed().as_millis() as u64, assertions.clone()); return Err(failure); } }
+            _ => {},
         }
         let signature = format!("{:?}|{}", action, tree);
         if seen.iter().filter(|x| x.as_str() == signature).count() >= 2 { return Err("AI assistant stopped: repeated action loop detected".into()); }
         seen.push_back(signature);
         if seen.len() > 12 { seen.pop_front(); }
-        if let Some((_path, file)) = save_file.as_mut() {
-            writeln!(file, "{}", replay_line(&action)).map_err(|e| format!("cannot write AI replay: {e}"))?;
-        }
+        if let Some((_path, file)) = save_file.as_mut() { writeln!(file, "{}", replay_line(&action)).map_err(|e| format!("cannot write AI replay: {e}"))?; }
         history.push(ai_http::Message::text("assistant", response));
         while history.len() > 22 { history.drain(2..4); }
         executed += 1;
         if let Some(result) = execute(m, &action, settle)? {
             println!("{result}");
             if let Action::AskUser(question) = &action {
+                clear_answer(&controls);
+                if terminal_answers.is_none() {
+                    let (sender, receiver) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        loop {
+                            let mut line = String::new();
+                            if std::io::stdin().read_line(&mut line).is_ok() && !line.trim().is_empty() {
+                                let _ = sender.send(line.trim().to_string());
+                            } else {
+                                break;
+                            }
+                        }
+                    });
+                    terminal_answers = Some(receiver);
+                }
                 print!("AI assistant asks: {question}\nAnswer: ");
                 let _ = std::io::stdout().flush();
-                let mut answer = String::new();
-                if std::io::stdin().read_line(&mut answer).is_ok() && !answer.trim().is_empty() {
-                    history.push(ai_http::Message::text("user", format!("User answer: {}", answer.trim())));
-                    continue;
-                }
-                let summary = format!("Ask user: {question}");
-                write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
-                return Err(summary);
+
+                let user_answer = loop {
+                    if controls.stop.load(Ordering::Relaxed) {
+                        let summary = "AI run stopped";
+                        write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]);
+                        return Err(summary.into());
+                    }
+                    if start.elapsed() >= timeout {
+                        let summary = "AI assistant timed out after 120 seconds";
+                        write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]);
+                        return Err(summary.into());
+                    }
+                    if controls.pause.load(Ordering::Relaxed) {
+                        settle(m, 100, false);
+                        continue;
+                    }
+                    if let Some(value) = take_answer(&controls) {
+                        break value;
+                    }
+                    let terminal_answer = match terminal_answers.as_ref().map(|receiver| receiver.try_recv()) {
+                        Some(Ok(value)) if !value.trim().is_empty() => Some(value),
+                        Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                            terminal_answers = None;
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(value) = terminal_answer {
+                        break value;
+                    }
+                    settle(m, 50, false);
+                };
+                history.push(ai_http::Message::text("user", format!("User answer: {}", user_answer.trim())));
+                continue;
             }
             let summary = result.clone();
             write_report(config, true, &summary, executed, start.elapsed().as_millis() as u64, Vec::new());
@@ -542,77 +507,104 @@ fn replay_line(action: &Action) -> String {
     }
 }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        #[test]
-        fn parses_supported_tool_calls() {
-            assert!(matches!(parse_action(r#"{"tool":"tap","x":100,"y":200}"#), Ok(Action::Tap(100., 200.))));
-            assert!(matches!(parse_action(r#"text {"tool":"swipe","x1":1,"y1":2,"x2":3,"y2":4,"ms":500}"#), Ok(Action::Swipe(1.,2.,3.,4.,500))));
-            assert!(parse_action(r#"{"tool":"type","text":"hello"}"#).is_ok());
-            assert!(parse_action(r#"{"tool":"unknown"}"#).is_err());
-        }
+    #[test]
+    fn parses_supported_tool_calls() {
+        assert!(matches!(parse_action(r#"{"tool":"tap","x":100,"y":200}"#), Ok(Action::Tap(100., 200.))));
+        assert!(matches!(parse_action(r#"text {"tool":"swipe","x1":1,"y1":2,"x2":3,"y2":4,"ms":500}"#), Ok(Action::Swipe(1.,2.,3.,4.,500))));
+        assert!(parse_action(r#"{"tool":"type","text":"hello"}"#).is_ok());
+        assert!(parse_action(r#"{"tool":"unknown"}"#).is_err());
+    }
 
-        #[test]
-        fn rejects_missing_coordinates() {
-            assert!(parse_action(r#"{"tool":"tap","x":100}"#).is_err());
-        }
+    #[test]
+    fn rejects_missing_coordinates() {
+        assert!(parse_action(r#"{"tool":"tap","x":100}"#).is_err());
+    }
 
-        #[test]
-        fn reads_dotenv_key_without_requiring_quotes() {
-            assert_eq!(dotenv_key("OTHER=value\nexport TINYDROID_AI_KEY=\"example-value\" # local only\n").as_deref(), Some("example-value"));
-            assert_eq!(dotenv_key("TINYDROID_AI_KEY='example-value'\n").as_deref(), Some("example-value"));
-            assert_eq!(dotenv_key("OTHER=value\n"), None);
-        }
+    #[test]
+    fn reads_dotenv_key_without_requiring_quotes() {
+        assert_eq!(dotenv_key("OTHER=value\nexport TINYDROID_AI_KEY=\"example-value\" # local only\n").as_deref(), Some("example-value"));
+        assert_eq!(dotenv_key("TINYDROID_AI_KEY='example-value'\n").as_deref(), Some("example-value"));
+        assert_eq!(dotenv_key("OTHER=value\n"), None);
+    }
 
-        #[test]
-        fn resolves_only_enabled_elements_from_the_current_tree() {
-            let tree = "0\t10\t20\t110\t220\tecf--\tButton\tContinue\n1\t5\t5\t5\t20\t-----\tView\tHidden";
-            let targets = view_targets(tree);
-            assert!(matches!(resolve_element(Action::TapElement("0".into()), &targets), Ok(Action::Tap(60., 120.))));
-            assert!(resolve_element(Action::TapElement("1".into()), &targets).is_err());
-            assert!(resolve_element(Action::TapElement("9".into()), &targets).is_err());
-        }
+    #[test]
+    fn resolves_only_enabled_elements_from_the_current_tree() {
+        let tree = "0\t10\t20\t110\t220\tecf--\tButton\tContinue\n1\t5\t5\t5\t20\t-----\tView\tHidden";
+        let targets = view_targets(tree);
+        assert!(matches!(resolve_element(Action::TapElement("0".into()), &targets), Ok(Action::Tap(60., 120.))));
+        assert!(resolve_element(Action::TapElement("1".into()), &targets).is_err());
+        assert!(resolve_element(Action::TapElement("9".into()), &targets).is_err());
+    }
 
-        #[test]
-        fn overlays_numbered_boxes_only_on_enabled_clickables() {
-            let tree = "0\t2\t2\t12\t12\tec---\tButton\tOpen\n1\t15\t2\t25\t12\te----\tTextView\tLabel\n2\t28\t2\t38\t12\t-c---\tButton\tDisabled";
-            let mut pixels = vec![0xff00_0000; 40 * 20];
-            overlay_clickables(40, 20, &mut pixels, tree);
-            assert_ne!(pixels[12 * 40 + 2], 0xff00_0000);
-            assert_eq!(pixels[2 * 40 + 15], 0xff00_0000);
-            assert_eq!(pixels[2 * 40 + 28], 0xff00_0000);
-        }
+    #[test]
+    fn overlays_numbered_boxes_only_on_enabled_clickables() {
+        let tree = "0\t2\t2\t12\t12\tec---\tButton\tOpen\n1\t15\t2\t25\t12\te----\tTextView\tLabel\n2\t28\t2\t38\t12\t-c---\tButton\tDisabled";
+        let mut pixels = vec![0xff00_0000; 40 * 20];
+        overlay_clickables(40, 20, &mut pixels, tree);
+        assert_ne!(pixels[12 * 40 + 2], 0xff00_0000);
+        assert_eq!(pixels[2 * 40 + 15], 0xff00_0000);
+        assert_eq!(pixels[2 * 40 + 28], 0xff00_0000);
+    }
 
-        #[test]
-        fn screenshot_runs_get_separate_directories() {
-            let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            let root = std::env::temp_dir().join(format!("tinydroid-ai-screenshots-{}-{unique}", std::process::id()));
-            let root_string = root.to_string_lossy().into_owned();
-            let first = create_screenshot_run_dir(&root_string).unwrap();
-            let second = create_screenshot_run_dir(&root_string).unwrap();
-            assert_ne!(first, second);
-            std::fs::remove_dir_all(root).unwrap();
-        }
+    #[test]
+    fn screenshot_runs_get_separate_directories() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("tinydroid-ai-screenshots-{}-{unique}", std::process::id()));
+        let root_string = root.to_string_lossy().into_owned();
+        let first = create_screenshot_run_dir(&root_string).unwrap();
+        let second = create_screenshot_run_dir(&root_string).unwrap();
+        assert_ne!(first, second);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
-        #[test]
-        fn parses_assertion_and_ask_actions() {
-            assert!(matches!(parse_action(r#"{"tool":"assert_text","text":"Welcome"}"#), Ok(Action::AssertText(t)) if t == "Welcome"));
-            assert!(matches!(parse_action(r#"{"tool":"assert_element","element":"0"}"#), Ok(Action::AssertElement(e)) if e == "0"));
-            assert!(matches!(parse_action(r#"{"tool":"assert_gone","element":"Delete"}"#), Ok(Action::AssertGone(e)) if e == "Delete"));
-            assert!(matches!(parse_action(r#"{"tool":"ask_user","question":"Continue?"}"#), Ok(Action::AskUser(q)) if q == "Continue?"));
-        }
+    #[test]
+    fn parses_assertion_and_ask_actions() {
+        assert!(matches!(parse_action(r#"{"tool":"assert_text","text":"Welcome"}"#), Ok(Action::AssertText(t)) if t == "Welcome"));
+        assert!(matches!(parse_action(r#"{"tool":"assert_element","element":"0"}"#), Ok(Action::AssertElement(e)) if e == "0"));
+        assert!(matches!(parse_action(r#"{"tool":"assert_gone","element":"Delete"}"#), Ok(Action::AssertGone(e)) if e == "Delete"));
+        assert!(matches!(parse_action(r#"{"tool":"ask_user","question":"Continue?"}"#), Ok(Action::AskUser(q)) if q == "Continue?"));
+    }
 
-        #[test]
-        fn replay_lines_round_trip_assertions() {
-            for action in [
-                Action::AssertText("Welcome".into()),
-                Action::AssertElement("0".into()),
-                Action::AssertGone("Loading".into()),
-            ] {
-                assert!(parse_action(&replay_line(&action)).is_ok());
-            }
+    #[test]
+    fn replay_lines_round_trip_assertions() {
+        for action in [
+            Action::AssertText("Welcome".into()),
+            Action::AssertElement("0".into()),
+            Action::AssertGone("Loading".into()),
+        ] {
+            assert!(parse_action(&replay_line(&action)).is_ok());
         }
+    }
+
+    #[test]
+    fn consume_browser_answer_returns_none_when_no_answer() {
+        let controls = Controls::default();
+        // No answer has been set; consuming should return None.
+        assert!(take_answer(&controls).is_none());
+    }
+
+    #[test]
+    fn consume_browser_answer_set_then_consumed() {
+        let controls = Controls::default();
+        answer(&controls, "browser answer");
+        // Consume the set answer.
+        let consumed = take_answer(&controls);
+        assert_eq!(consumed.as_deref(), Some("browser answer"));
+        // After consume, the Mutex should hold None.
+        assert!(take_answer(&controls).is_none());
+    }
+
+    #[test]
+    fn consume_browser_answer_uses_independent_controls() {
+        let controls1 = Controls::default();
+        let controls2 = Controls::default();
+        // Set an answer on controls1 only.
+        answer(&controls1, "answer for controls1");
+        // Consuming from controls2 (independent instance) returns None.
+        assert!(take_answer(&controls2).is_none());
+    }
 }
-

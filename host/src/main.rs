@@ -34,6 +34,8 @@ mod card;
 mod vault;
 mod ai;
 mod ai_http;
+use ai::RunSignal;
+use std::sync::{Arc, Mutex};
 #[cfg(all(feature = "trace", unix))]
 mod prof;
 #[cfg(all(feature = "trace", unix))]
@@ -526,6 +528,8 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     let spots = std::cell::RefCell::new(String::new());
     let ai_view = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let ai_view_capture = ai_view.clone();
+    let run_signal = Arc::new(Mutex::new(RunSignal::new()));
+    let run_signal_clone = run_signal.clone();
     let mut opened: Option<Vec<u32>> = None;
     // when the first of them was there, and the work until then
     let first = std::cell::Cell::new((0u64, 0u64));
@@ -537,10 +541,18 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
             link::turn(m, &o.data);
             one::look(m);
             for e in m.events() {
+                if let Event::Crash(s) = &e {
+                    *run_signal_clone.lock().unwrap() = RunSignal { crash: Some(s.clone()), foreground_package_expected: None, foreground_package_seen: None };
+                    return; // stop run_for on crash
+                }
                 if let Event::Other(s) = &e {
                     if let Some(tree) = s.strip_prefix("ai-view ") { *ai_view_capture.borrow_mut() = tree.to_string(); continue; }
                 }
                 if let Event::Other(s) = &e { if s.starts_with("spots ") { *spots.borrow_mut() = s.clone(); continue; } }
+                if let Event::Open(x) = &e {
+                    // Track the package that is now in front; used to verify --ai-package
+                    *run_signal_clone.lock().unwrap() = RunSignal { crash: None, foreground_package_expected: None, foreground_package_seen: Some(x.clone()) };
+                }
                 println!("{:7.3} {:?}", t0.elapsed().as_secs_f64(), e);
                 if let Event::Drawn(n) = &e { drawn.borrow_mut().push_str(n); if first.get().1 == 0 { first.set((m.vm.host.now(), os::spent())); } }
                 let to = match e { Event::Home => String::new(), Event::Open(x) => x, _ => continue };
@@ -563,9 +575,33 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     };
     if page.is_some() {
         if let Some(goal) = serve_ai_goal(&cmds)? {
-            let config = ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone() };
+            let config = ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) };
             at.set(0);
+            // exposed to JS via WebSocket; the AI loop writes transcript/status messages
+            let _ = page.as_ref().map(|p| p.borrow_mut().tell(&format!("ai-goal {}", goal)));
             ai::run(&mut m, goal, &config, &mut run_for, ai_view.clone())?;
+            // After ai::run completes, check if a crash occurred and report result
+            let signal = run_signal.lock().unwrap();
+            if signal.crash.is_some() {
+                let summary = format!("AI run crashed: {}", signal.crash.as_deref().unwrap());
+                eprintln!("{summary}");
+                let _ = page.as_ref().map(|p| p.borrow_mut().tell(&format!("ai-status {summary}")));
+                // TODO: save failure.png if possible
+                std::process::exit(1);
+            } else {
+                // read the report file if --ai-report was given, else report success
+                let report_path = &o.ai_report;
+                if let Some(path) = report_path {
+                    if let Ok(text) = std::fs::read_to_string(path) {
+                        // the report JSON may contain passed/summary; echo as status
+                        let _ = page.as_ref().map(|p| p.borrow_mut().tell(&format!("ai-status {}", text.trim())));
+                    } else {
+                        let _ = page.as_ref().map(|p| p.borrow_mut().tell("ai-status AI run completed"));
+                    }
+                } else {
+                    let _ = page.as_ref().map(|p| p.borrow_mut().tell("ai-status AI run completed"));
+                }
+            }
         }
     }
     if let Some(w) = page.clone() {
@@ -606,7 +642,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
         // the hands of a script. They are a program's, not a person's: for an app under development, or it ends here
         macro_rules! hand { () => { match m.robot() { Ok(r) => r, Err(e) => { leave(&mut m); return Err(format!("{}: {e}", w[0])); } } } }
         match w[0] {
-            "ai" => ai::run(&mut m, c[3..].trim(), &ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone() }, &mut run_for, ai_view.clone())?,
+            "ai" => ai::run(&mut m, c[3..].trim(), &ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) }, &mut run_for, ai_view.clone())?,
             "wait" => run_for(&mut m, f(1) as u64, false),
             // the test app (tests/suite), for as long as it takes
             "suite" => { let e = std::time::Instant::now() + std::time::Duration::from_millis(f(1) as u64); while !SUITE.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < e { run_for(&mut m, 100, false); } run_for(&mut m, 300, false); }

@@ -67,3 +67,27 @@ Current pushed: a7a3c73 partial ai_http.rs vision types.
 ## Order
 Launch, vision wiring, ask_user, assertions/report, async, panel, replay, vault, docs, e2e.
 Antigravity quota resets about 4 Jan 2027.
+TinyDroid Testing Agent Target 3
+Goal loop
+Goal (natural language) -> Planner breaks into tasks -> Executor runs each task -> Verifier asserts -> Report pass/fail -> Memory update.
+Task loop
+Task: precondition, steps, assertion, retry limit.
+Step: capture screenshot + view tree (tree may be empty for Flutter canvas, vision fallback), LLM picks one action, execute via robot debuggable gate, settle, capture again, check progress/loop/crash.
+Database
+Graph DB: nodes Screen, Element, Action, Task, Run, Bug. Edges: screen -action-> screen, task contains steps, run executed task, bug found on screen.
+Vector DB: embeddings of screenshot, view tree text, goal/task text, failure summary. Search similar screens, past successful paths, known failures before LLM call.
+Memory use
+Before planning: retrieve similar goals/tasks and known screen graph.
+During execution: if screen known, reuse proven action path, LLM only on unknown/changed screen.
+After run: store screens, transitions, assertions, screenshots, result, replay script.
+Agent components
+Planner, Executor, Verifier, Memory (graph+vector), Reporter, Safety (debuggable only, max steps/time, consent for screenshots, stop/pause, ask_user).
+Storage MVP
+SQLite for graph tables + local vector index file. No external DB server first. Export JSON report and replay JSONL.
+Build order
+Vision fallback when tree empty
+Task/assert/report structure
+SQLite run/screen/action storage
+Embeddings + similarity search
+Planner using memory
+Panel: goal, tasks, live steps, graph, report
