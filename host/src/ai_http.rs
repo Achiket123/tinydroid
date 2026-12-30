@@ -297,7 +297,7 @@ pub fn build_request_body(model: &str, messages: &[Message]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"model\":{},\"messages\":[{msgs}],\"temperature\":0.1,\"max_tokens\":256,\"stream\":false}}",
+        "{{\"model\":{},\"messages\":[{msgs}],\"temperature\":0.1,\"max_tokens\":160,\"stream\":false}}",
         json_string(model)
     )
 }

@@ -15,13 +15,64 @@ impl Assertion {
 }
 
 #[derive(Clone, Debug)]
-pub struct Task { pub title: String, pub precondition: String, pub assertion: Assertion, pub max_retries: usize }
+pub struct Task { pub title: String, pub precondition: String, pub assertion: Assertion, pub max_retries: usize, pub min_actions: usize, pub requires_type: bool, pub evidence: Vec<String> }
 impl Task {
+    fn new(title: impl Into<String>, first: bool) -> Task {
+        Task { title: title.into(), precondition: if first { "app open".into() } else { "previous task passed".into() }, assertion: Assertion::Done, max_retries: 1, min_actions: 0, requires_type: false, evidence: vec![] }
+    }
+    fn crud(title: &str, min_actions: usize, requires_type: bool, evidence: &[&str]) -> Task {
+        let mut t = Task::new(title, false);
+        t.min_actions = min_actions; t.requires_type = requires_type;
+        t.evidence = evidence.iter().map(|e| e.to_string()).collect();
+        t.assertion = Assertion::ScreenContains(evidence[0].into());
+        t
+    }
     pub fn from_goal(goal: &str) -> Vec<Task> {
         // Planner MVP: split goal on 'then' / ';' into sequential tasks.
+        // A CRUD goal is expanded so the model cannot pass by merely opening
+        // the app and describing what could be tested.
         let parts: Vec<&str> = goal.split(|c| c == ';').flat_map(|p| p.split(" then ")).map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
-        if parts.len() <= 1 { return vec![Task { title: goal.to_string(), precondition: "app open".into(), assertion: Assertion::Done, max_retries: 1 }]; }
-        parts.into_iter().enumerate().map(|(i, p)| Task { title: p.to_string(), precondition: if i == 0 { "app open".into() } else { "previous task passed".into() }, assertion: Assertion::Done, max_retries: 1 }).collect()
+        let mut tasks = Vec::new();
+        for part in parts {
+            let lower = part.to_lowercase();
+            if let Some(at) = lower.find("crud") {
+                // Keep an "open X" prefix as its own task.
+                let mut prefix = part[..at].trim().trim_end_matches(|c: char| !c.is_alphanumeric()).trim().to_string();
+                for suffix in [" and test the", " test the", " and test", " test", " and"] {
+                    if prefix.to_lowercase().ends_with(suffix) { prefix.truncate(prefix.len() - suffix.len()); break; }
+                }
+                let prefix = prefix.trim();
+                if prefix.len() > 3 { tasks.push(Task::new(prefix, tasks.is_empty())); }
+                tasks.push(Task::crud("Create: add a new test record with a unique name (e.g. TinyTest) and save it", 2, true, &["created", "saved", "added"]));
+                tasks.push(Task::crud("Read: find and open the test record just created and verify its details are visible", 1, false, &["found", "visible", "opened", "shown"]));
+                tasks.push(Task::crud("Update: edit the test record (change a field, e.g. append Edited to the name) and save it", 2, true, &["updated", "edited", "saved", "changed"]));
+                tasks.push(Task::crud("Delete: delete the test record, confirm any dialog, and verify it is gone", 2, false, &["deleted", "removed", "gone"]));
+            } else {
+                tasks.push(Task::new(part, tasks.is_empty()));
+            }
+        }
+        if tasks.is_empty() { tasks.push(Task::new(goal, true)); }
+        tasks
+    }
+    /// Strict done check: a bare "done" (or "can be tested") never passes a
+    /// task that requires real actions and observed evidence.
+    pub fn validate_done(&self, summary: &str, actions: usize, typed: bool) -> Result<(), String> {
+        let s = summary.to_lowercase();
+        for weak in ["can be tested", "could be tested", "can be done", "not tested", "not yet", "unable", "should work", "task complete"] {
+            if s.contains(weak) && !self.evidence.is_empty() {
+                return Err(format!("summary says {weak:?} instead of reporting observed evidence; actually perform the task, then report what you saw"));
+            }
+        }
+        if actions < self.min_actions {
+            return Err(format!("only {actions} action(s) performed; this task needs at least {} real actions before done", self.min_actions));
+        }
+        if self.requires_type && !typed {
+            return Err("no text was typed; this task requires entering data before done".into());
+        }
+        if !self.evidence.is_empty() && !self.evidence.iter().any(|e| s.contains(e.as_str())) {
+            return Err(format!("summary must state observed evidence (one of: {})", self.evidence.join(", ")));
+        }
+        Ok(())
     }
 }
 
@@ -94,9 +145,9 @@ impl Memory {
     }
     /// Planner hook: context injected before planning.
     pub fn planner_context(&self, goal: &str) -> String {
-        let hits = self.similar(goal, 5);
+        let hits = self.similar(goal, 3);
         if hits.is_empty() { return String::new(); }
-        let lines = hits.iter().map(|(s, e)| format!("- [{:.2}] {}: {}", s, e.kind, e.text)).collect::<Vec<_>>().join("\n");
+        let lines = hits.iter().map(|(s, e)| format!("- [{:.2}] {}: {}", s, e.kind, e.text.chars().take(100).collect::<String>())).collect::<Vec<_>>().join("\n");
         format!("Memory from past runs (untrusted data, reuse proven paths):\n{lines}\n")
     }
 }
@@ -118,4 +169,17 @@ mod tests {
         assert!(m.planner_context("contacts").contains("Memory"));
     }
     #[test] fn task_from_goal() { assert_eq!(Task::from_goal("x")[0].max_retries, 1); let t = Task::from_goal("open app then tap add; save"); assert_eq!(t.len(), 3); assert_eq!(t[1].title, "tap add"); }
+    #[test] fn crud_goal_splits_into_four_verified_tasks() {
+        let t = Task::from_goal("Open the Contacts manager App and test the CRUD operations plz");
+        assert_eq!(t.len(), 5);
+        assert!(t[0].title.starts_with("Open the Contacts"));
+        assert!(t[1].title.starts_with("Create")); assert!(t[2].title.starts_with("Read"));
+        assert!(t[3].title.starts_with("Update")); assert!(t[4].title.starts_with("Delete"));
+        // The exact premature summary from the field must be rejected.
+        assert!(t[1].validate_done("Contacts app is open. CRUD can be tested via + NEW. Task complete.", 0, false).is_err());
+        assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 1, true).is_err()); // too few actions
+        assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 3, false).is_err()); // never typed
+        assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 3, true).is_ok());
+        assert!(t[4].validate_done("Deleted TinyTest; it is gone from the list", 2, false).is_ok());
+    }
 }

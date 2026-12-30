@@ -190,8 +190,8 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   ai \"GOAL\"        use the configured model to automate a debuggable app; with --serve, watch it live
   --ai-endpoint URL OpenAI-compatible endpoint; Groq: https://api.groq.com/openai/v1/chat/completions
   --ai-model NAME  model name sent to the endpoint (default local; required by Groq)
-  --ai-max-steps N maximum AI actions (default 25)
-  --ai-timeout SECS overall AI timeout (default 300)
+  --ai-max-steps N maximum AI actions (default 40)
+  --ai-timeout SECS overall AI timeout (default 600)
   --ai-save FILE   save replay actions to FILE
   --ai-replay FILE replay actions without LLM calls
   --ai-vision      send JPEG screenshots each step
@@ -265,7 +265,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 25, ai_timeout: 300, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_memory: None, ai_screenshot_dir: "ai-screenshots".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 40, ai_timeout: 600, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_memory: None, ai_screenshot_dir: "ai-screenshots".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -308,8 +308,8 @@ fn main() {
             "--script" => o.script = v,
             "--ai-endpoint" => o.ai_endpoint = v,
             "--ai-model" => o.ai_model = v,
-            "--ai-max-steps" => o.ai_max_steps = v.parse().unwrap_or(25).clamp(1, 100),
-            "--ai-timeout" => o.ai_timeout = v.parse().unwrap_or(300).clamp(30, 1800),
+            "--ai-max-steps" => o.ai_max_steps = v.parse().unwrap_or(40).clamp(1, 100),
+            "--ai-timeout" => o.ai_timeout = v.parse().unwrap_or(600).clamp(30, 1800),
             "--ai-save" => o.ai_save = Some(v),
             "--ai-replay" => o.ai_replay = Some(v),
             "--ai-vision" => { o.ai_vision = true; i -= 1; }
