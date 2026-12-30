@@ -8,7 +8,7 @@
 //! No framework-specific code: canvas apps (empty tree) are explored from
 //! OCR edges, native/Compose/WebView apps from tree edges, both merged.
 
-use crate::ai_agent::hash_text;
+use crate::ai_agent::{cosine, embed, hash_text};
 use crate::ai_http::json_string;
 use crate::ai_ocr::{normalize_text, OcrResult, OcrWord};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,6 +29,13 @@ pub struct ExploreSettings {
     pub no_new_node_limit: usize,
     pub max_scroll_per_template: usize,
     pub representative_rows: usize,
+    /// Persistent Turso app memory: load known pages/buttons and skip
+    /// terminal buttons instead of repeating the same operations.
+    pub memory: bool,
+    /// Ignore loaded memory for this run (does not delete the DB).
+    pub fresh: bool,
+    /// Re-traverse known explored/no-op buttons instead of skipping them.
+    pub recheck: bool,
 }
 impl Default for ExploreSettings {
     fn default() -> Self {
@@ -47,6 +54,9 @@ impl Default for ExploreSettings {
             no_new_node_limit: 12,
             max_scroll_per_template: 2,
             representative_rows: 3,
+            memory: true,
+            fresh: false,
+            recheck: false,
         }
     }
 }
@@ -100,7 +110,7 @@ impl Safety {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EdgeStatus { Unexplored, Traversing, Explored, Blocked, NoOp, Crash, External, NeedsInput }
+pub enum EdgeStatus { Unexplored, Traversing, Explored, Blocked, NoOp, Crash, External, NeedsInput, DoneFromMemory }
 impl EdgeStatus {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -112,6 +122,7 @@ impl EdgeStatus {
             EdgeStatus::Crash => "crash",
             EdgeStatus::External => "external",
             EdgeStatus::NeedsInput => "needs_input",
+            EdgeStatus::DoneFromMemory => "done_from_memory",
         }
     }
     pub fn parse(s: &str) -> EdgeStatus {
@@ -123,6 +134,7 @@ impl EdgeStatus {
             "crash" => EdgeStatus::Crash,
             "external" => EdgeStatus::External,
             "needs_input" => EdgeStatus::NeedsInput,
+            "done_from_memory" => EdgeStatus::DoneFromMemory,
             _ => EdgeStatus::Unexplored,
         }
     }
@@ -223,6 +235,8 @@ pub struct NodeRecord {
     /// Normalized candidate edge labels seen on this screen, for
     /// template/label-similarity matching when volatile pixels/text move.
     pub labels: String,
+    pub from_memory: bool,
+    pub memory_verified: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -240,6 +254,10 @@ pub struct EdgeRecord {
     pub before_frame: String,
     pub after_frame: String,
     pub attempts: usize,
+    pub edge_key: String,
+    pub from_memory: bool,
+    pub known_result: String,
+    pub known_to_template: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -258,15 +276,28 @@ pub struct Coverage {
     pub templates: usize,
     pub no_new_node_streak: usize,
     pub stop_reason: String,
+    pub pages_done: usize,
+    pub pages_total_known: usize,
+    pub buttons_done: usize,
+    pub buttons_total_known: usize,
+    pub skipped_from_memory: usize,
+    pub new_discoveries: usize,
+    pub memory_screens_loaded: usize,
+    pub memory_edges_loaded: usize,
 }
 impl Coverage {
+    pub fn pages_percent(&self) -> usize { if self.pages_total_known == 0 { 0 } else { self.pages_done * 100 / self.pages_total_known } }
+    pub fn buttons_percent(&self) -> usize { if self.buttons_total_known == 0 { 0 } else { self.buttons_done * 100 / self.buttons_total_known } }
     pub fn summary(&self) -> String {
         let stop = if self.stop_reason.is_empty() { String::new() } else { format!(" stop_reason={}", self.stop_reason) };
         format!(
-            "nodes={} templates={} edges={} explored={} blocked={} needs_input={} no_op={} crash={} external={} unexplored={} max_depth={} actions={} no_new_streak={}{}",
+            "nodes={} templates={} edges={} explored={} blocked={} needs_input={} no_op={} crash={} external={} unexplored={} max_depth={} actions={} no_new_streak={} pages_done={}/{} ({}%) buttons_done={}/{} ({}%) skipped_from_memory={} new_discoveries={} memory_loaded=screens:{} edges:{}{}",
             self.nodes, self.templates, self.edges, self.explored, self.blocked, self.needs_input,
             self.no_op, self.crash, self.external, self.unexplored, self.max_depth, self.actions,
-            self.no_new_node_streak, stop
+            self.no_new_node_streak, self.pages_done, self.pages_total_known, self.pages_percent(),
+            self.buttons_done, self.buttons_total_known, self.buttons_percent(),
+            self.skipped_from_memory, self.new_discoveries,
+            self.memory_screens_loaded, self.memory_edges_loaded, stop
         )
     }
 }
@@ -290,6 +321,14 @@ pub struct Graph {
     pub stop_reason: String,
     pub no_new_node_streak: usize,
     pub recovery_failures: usize,
+    pub skipped_from_memory: usize,
+    pub new_discoveries: usize,
+    pub memory_screens_loaded: usize,
+    pub memory_edges_loaded: usize,
+    /// template|edge_key pairs already traversed this run: never repeat.
+    pub traversed_keys: HashSet<String>,
+    /// template|edge_key|destination outcomes already seen (cycle guard).
+    pub outcome_keys: HashSet<String>,
 }
 impl Graph {
     pub fn node(&self, id: &str) -> Option<&NodeRecord> { self.nodes.iter().find(|n| n.id == id) }
@@ -300,13 +339,48 @@ impl Graph {
         self.nodes.iter().find(|n| n.fingerprint == fingerprint)
     }
     pub fn matching_node(&self, fingerprint: &str, template_key: &str, labels: &[String]) -> Option<&NodeRecord> {
-        if let Some(n) = self.node_by_fingerprint(fingerprint) { return Some(n); }
-        self.nodes.iter()
+        self.matching_node_scored(fingerprint, template_key, labels, "").map(|(n, _, _)| n)
+    }
+    /// Match order: exact fingerprint, template+labels, then vector
+    /// similarity over title/labels/OCR/tree text (near-duplicate page
+    /// whose fingerprint moved slightly). Returns (node, match kind, score).
+    pub fn matching_node_scored(&self, fingerprint: &str, template_key: &str, labels: &[String], text: &str) -> Option<(&NodeRecord, &'static str, f32)> {
+        if let Some(n) = self.node_by_fingerprint(fingerprint) { return Some((n, "fingerprint", 1.0)); }
+        if let Some((sim, n)) = self.nodes.iter()
             .filter(|n| n.template_key == template_key)
             .map(|n| (label_similarity(&n.labels, labels), n))
             .filter(|(sim, _)| *sim >= 0.5)
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)) {
+            return Some((n, "template", sim));
+        }
+        let query = format!("{} {}", labels.join(" "), text);
+        if meaningful_text(&query).is_empty() { return None; }
+        let qv = embed(&mask_all_numbers(&query));
+        self.nodes.iter()
+            .filter(|n| !n.external)
+            .map(|n| {
+                let stored = format!("{} {} {} {}", n.title, n.labels.replace('|', " "), n.ocr_text, n.tree_text);
+                let vector = cosine(&qv, &embed(&mask_all_numbers(&stored)));
+                let label_sim = label_similarity(&n.labels, labels);
+                (vector, label_sim, n)
+            })
+            .filter(|(vector, label_sim, _)| *vector >= 0.82 && *label_sim >= 0.3)
             .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(_, n)| n)
+            .map(|(vector, _, n)| (n, "vector", vector))
+    }
+    /// This page is done when every discovered button on it is terminal
+    /// (explored / no-op / blocked / needs-input / crash / external /
+    /// done-from-memory). Returns (done buttons, total buttons).
+    pub fn page_coverage(&self, node_id: &str) -> (usize, usize) {
+        let edges: Vec<&EdgeRecord> = self.edges.iter().filter(|e| e.from == node_id).collect();
+        (edges.iter().filter(|e| e.status.terminal()).count(), edges.len())
+    }
+    pub fn page_done(&self, node_id: &str) -> bool {
+        let Some(node) = self.node(node_id) else { return false };
+        if node.external || node.loading_timeout { return true; }
+        if !node.edges_discovered && !node.memory_verified { return false; }
+        let (done, total) = self.page_coverage(node_id);
+        total > 0 && done == total
     }
     pub fn next_node_id(&self) -> String { format!("screen_{:04}", self.nodes.len() + 1) }
     pub fn next_edge_id(&self) -> String { format!("edge_{:04}", self.edges.len() + 1) }
@@ -319,6 +393,10 @@ impl Graph {
             templates: self.template_count(),
             no_new_node_streak: self.no_new_node_streak,
             stop_reason: self.stop_reason.clone(),
+            skipped_from_memory: self.skipped_from_memory,
+            new_discoveries: self.new_discoveries,
+            memory_screens_loaded: self.memory_screens_loaded,
+            memory_edges_loaded: self.memory_edges_loaded,
             ..Default::default()
         };
         for e in &self.edges {
@@ -329,9 +407,14 @@ impl Graph {
                 EdgeStatus::NoOp => c.no_op += 1,
                 EdgeStatus::Crash => c.crash += 1,
                 EdgeStatus::External => c.external += 1,
+                EdgeStatus::DoneFromMemory => c.explored += 1,
                 EdgeStatus::Unexplored | EdgeStatus::Traversing => c.unexplored += 1,
             }
         }
+        c.pages_total_known = self.nodes.iter().filter(|n| !n.external).count();
+        c.pages_done = self.nodes.iter().filter(|n| !n.external && self.page_done(&n.id)).count();
+        c.buttons_total_known = self.edges.len();
+        c.buttons_done = self.edges.iter().filter(|e| e.status.terminal()).count();
         c
     }
     pub fn template_count(&self) -> usize {
@@ -355,6 +438,10 @@ impl Graph {
     fn edge_allowed(&self, e: &EdgeRecord, settings: &ExploreSettings) -> bool {
         if e.status != EdgeStatus::Unexplored || !settings.allows(e.safety) { return false; }
         let Some(node) = self.node(&e.from) else { return false };
+        if !settings.recheck && !e.edge_key.is_empty()
+            && self.traversed_keys.contains(&format!("{}|{}", node.template_key, e.edge_key)) {
+            return false;
+        }
         if node.depth >= settings.max_depth || node.external || node.loading_timeout { return false; }
         if e.source == "scroll"
             && self.scroll_traversed_for_template(&node.template_key) >= settings.max_scroll_per_template {
@@ -435,7 +522,7 @@ impl Graph {
         let mut seen: HashSet<String> = HashSet::from([from.to_string()]);
         let mut queue: VecDeque<String> = VecDeque::from([from.to_string()]);
         while let Some(node) = queue.pop_front() {
-            for e in self.edges.iter().filter(|e| e.from == node && e.status == EdgeStatus::Explored) {
+            for e in self.edges.iter().filter(|e| e.from == node && matches!(e.status, EdgeStatus::Explored | EdgeStatus::DoneFromMemory)) {
                 let Some(dst) = &e.to else { continue };
                 if seen.insert(dst.clone()) {
                     prev.insert(dst.clone(), (e.id.clone(), node.clone()));
@@ -1041,6 +1128,42 @@ pub fn discover_edges(tree: &str, ocr: Option<&OcrResult>, width: usize, height:
     out
 }
 
+/// Stable button identity across runs: page template + normalized label
+/// + source + selector identity + coarse position bucket. Coordinates may
+/// shift a few pixels; the bucket (5% of screen) absorbs that, while a
+/// genuinely different button keeps a different key.
+pub fn edge_key(template_key: &str, label: &str, source: &str, selector: &Selector) -> String {
+    let identity = if !selector.element_id.is_empty() {
+        format!("id:{}", selector.element_id)
+    } else if !selector.tree_text.is_empty() {
+        format!("tree:{}", mask_all_numbers(&selector.tree_text))
+    } else if !selector.ocr_text.is_empty() {
+        format!("ocr:{}", mask_all_numbers(&selector.ocr_text))
+    } else {
+        "pos".to_string()
+    };
+    let bucket = |v: f32| (v.clamp(0., 1.) * 20.).round() as i64;
+    hash_text(&format!(
+        "edge|{template_key}|{}|{source}|{identity}|{},{}",
+        mask_all_numbers(label), bucket(selector.relative.0), bucket(selector.relative.1),
+    ))
+}
+
+pub fn selector_json(selector: &Selector) -> String {
+    format!(
+        "{{\"element_id\":{},\"tree_text\":{},\"ocr_text\":{},\"bounds\":{},\"relative\":[{:.4},{:.4}]}}",
+        json_string(&selector.element_id), json_string(&selector.tree_text),
+        json_string(&selector.ocr_text), bounds_json(&selector.bounds),
+        selector.relative.0, selector.relative.1,
+    )
+}
+
+/// Text embedded for vector screen matching / Turso storage.
+pub fn screen_memory_text(title: &str, labels: &[String], tree_text: &str, ocr_text: &str) -> String {
+    mask_all_numbers(&format!("{title} {} {tree_text} {ocr_text}", labels.join(" ")))
+        .chars().take(1200).collect()
+}
+
 // ---------- rendering ----------
 
 pub fn html_escape(s: &str) -> String {
@@ -1055,15 +1178,15 @@ fn bounds_json(b: &Bounds) -> String {
 pub fn graph_json(graph: &Graph, settings: &ExploreSettings) -> String {
     let cov = graph.coverage();
     let nodes = graph.nodes.iter().map(|n| format!(
-        "{{\"id\":{},\"fingerprint\":{},\"template_key\":{},\"title\":{},\"package\":{},\"activity\":{},\"depth\":{},\"screenshot\":{},\"tree_empty\":{},\"tree_text\":{},\"ocr_text\":{},\"first_seen_step\":{},\"visit_count\":{},\"external\":{},\"loading_timeout\":{},\"labels\":{}}}",
+        "{{\"id\":{},\"fingerprint\":{},\"template_key\":{},\"title\":{},\"package\":{},\"activity\":{},\"depth\":{},\"screenshot\":{},\"tree_empty\":{},\"tree_text\":{},\"ocr_text\":{},\"first_seen_step\":{},\"visit_count\":{},\"external\":{},\"loading_timeout\":{},\"labels\":{},\"from_memory\":{},\"memory_verified\":{}}}",
         json_string(&n.id), json_string(&n.fingerprint), json_string(&n.template_key),
         json_string(&n.title), json_string(&n.package), json_string(&n.activity),
         n.depth, json_string(&n.screenshot), n.tree_empty,
         json_string(&n.tree_text), json_string(&n.ocr_text),
-        n.first_seen_step, n.visit_count, n.external, n.loading_timeout, json_string(&n.labels),
+        n.first_seen_step, n.visit_count, n.external, n.loading_timeout, json_string(&n.labels), n.from_memory, n.memory_verified,
     )).collect::<Vec<_>>().join(",");
     let edges = graph.edges.iter().map(|e| format!(
-        "{{\"id\":{},\"from\":{},\"to\":{},\"label\":{},\"source\":{},\"action\":{},\"selector\":{{\"element_id\":{},\"tree_text\":{},\"ocr_text\":{},\"bounds\":{},\"relative\":[{:.4},{:.4}]}},\"safety\":{},\"status\":{},\"result\":{},\"before_frame\":{},\"after_frame\":{},\"attempts\":{}}}",
+        "{{\"id\":{},\"from\":{},\"to\":{},\"label\":{},\"source\":{},\"action\":{},\"selector\":{{\"element_id\":{},\"tree_text\":{},\"ocr_text\":{},\"bounds\":{},\"relative\":[{:.4},{:.4}]}},\"safety\":{},\"status\":{},\"result\":{},\"before_frame\":{},\"after_frame\":{},\"attempts\":{},\"edge_key\":{},\"from_memory\":{},\"known_result\":{},\"known_to_template\":{}}}",
         json_string(&e.id), json_string(&e.from),
         e.to.as_ref().map(|t| json_string(t)).unwrap_or_else(|| "null".into()),
         json_string(&e.label), json_string(&e.source), e.action_json,
@@ -1072,16 +1195,17 @@ pub fn graph_json(graph: &Graph, settings: &ExploreSettings) -> String {
         e.selector.relative.0, e.selector.relative.1,
         json_string(e.safety.as_str()), json_string(e.status.as_str()),
         json_string(&e.result), json_string(&e.before_frame), json_string(&e.after_frame),
-        e.attempts,
+        e.attempts, json_string(&e.edge_key), e.from_memory,
+        json_string(&e.known_result), json_string(&e.known_to_template),
     )).collect::<Vec<_>>().join(",");
     format!(
-        "{{\"label\":{},\"package\":{},\"finished\":{},\"summary\":{},\"stop_reason\":{},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{},\"loading_timeout_secs\":{},\"no_new_node_limit\":{},\"max_scroll_per_template\":{},\"representative_rows\":{}}},\"coverage\":{{\"nodes\":{},\"templates\":{},\"edges\":{},\"explored\":{},\"blocked\":{},\"needs_input\":{},\"no_op\":{},\"crash\":{},\"external\":{},\"unexplored\":{},\"max_depth\":{},\"actions\":{},\"no_new_node_streak\":{},\"stop_reason\":{}}},\"nodes\":[{}],\"edges\":[{}]}}",
+        "{{\"label\":{},\"package\":{},\"finished\":{},\"summary\":{},\"stop_reason\":{},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{},\"loading_timeout_secs\":{},\"no_new_node_limit\":{},\"max_scroll_per_template\":{},\"representative_rows\":{},\"memory\":{},\"fresh\":{},\"recheck\":{}}},\"coverage\":{{\"nodes\":{},\"templates\":{},\"edges\":{},\"explored\":{},\"blocked\":{},\"needs_input\":{},\"no_op\":{},\"crash\":{},\"external\":{},\"unexplored\":{},\"max_depth\":{},\"actions\":{},\"no_new_node_streak\":{},\"stop_reason\":{},\"pages_done\":{},\"pages_total_known\":{},\"pages_percent\":{},\"buttons_done\":{},\"buttons_total_known\":{},\"buttons_percent\":{},\"skipped_from_memory\":{},\"new_discoveries\":{},\"memory_screens_loaded\":{},\"memory_edges_loaded\":{}}},\"nodes\":[{}],\"edges\":[{}]}}",
         json_string(&graph.label), json_string(&graph.package), graph.finished,
         json_string(&graph.summary), json_string(&graph.stop_reason),
         settings.max_depth, settings.max_nodes, settings.max_actions, settings.timeout_secs,
-        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs, settings.loading_timeout_secs, settings.no_new_node_limit, settings.max_scroll_per_template, settings.representative_rows,
+        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs, settings.loading_timeout_secs, settings.no_new_node_limit, settings.max_scroll_per_template, settings.representative_rows, settings.memory, settings.fresh, settings.recheck,
         cov.nodes, cov.templates, cov.edges, cov.explored, cov.blocked, cov.needs_input, cov.no_op,
-        cov.crash, cov.external, cov.unexplored, cov.max_depth, cov.actions, cov.no_new_node_streak, json_string(&cov.stop_reason),
+        cov.crash, cov.external, cov.unexplored, cov.max_depth, cov.actions, cov.no_new_node_streak, json_string(&cov.stop_reason), cov.pages_done, cov.pages_total_known, cov.pages_percent(), cov.buttons_done, cov.buttons_total_known, cov.buttons_percent(), cov.skipped_from_memory, cov.new_discoveries, cov.memory_screens_loaded, cov.memory_edges_loaded,
         nodes, edges,
     )
 }
@@ -1089,12 +1213,12 @@ pub fn graph_json(graph: &Graph, settings: &ExploreSettings) -> String {
 pub fn manifest_json(graph: &Graph, settings: &ExploreSettings, output_dir: &str) -> String {
     let cov = graph.coverage();
     format!(
-        "{{\"kind\":\"tinydroid-explore\",\"label\":{},\"package\":{},\"output_dir\":{},\"started_ms\":{},\"finished\":{},\"summary\":{},\"stop_reason\":{},\"coverage\":{},\"files\":{{\"graph\":\"graph.json\",\"events\":\"events.jsonl\",\"report\":\"report.html\",\"replay\":\"replay.jsonl\",\"nodes\":\"nodes/\",\"edges\":\"edges/\"}},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{},\"loading_timeout_secs\":{},\"no_new_node_limit\":{},\"max_scroll_per_template\":{},\"representative_rows\":{}}}}}",
+        "{{\"kind\":\"tinydroid-explore\",\"label\":{},\"package\":{},\"output_dir\":{},\"started_ms\":{},\"finished\":{},\"summary\":{},\"stop_reason\":{},\"coverage\":{},\"files\":{{\"graph\":\"graph.json\",\"events\":\"events.jsonl\",\"report\":\"report.html\",\"replay\":\"replay.jsonl\",\"nodes\":\"nodes/\",\"edges\":\"edges/\"}},\"settings\":{{\"max_depth\":{},\"max_nodes\":{},\"max_actions\":{},\"timeout_secs\":{},\"safe_mode\":{},\"allow_destructive\":{},\"allow_external\":{},\"scroll_edges\":{},\"launch_timeout_secs\":{},\"loading_timeout_secs\":{},\"no_new_node_limit\":{},\"max_scroll_per_template\":{},\"representative_rows\":{},\"memory\":{},\"fresh\":{},\"recheck\":{}}}}}",
         json_string(&graph.label), json_string(&graph.package), json_string(output_dir),
         graph.started_ms, graph.finished, json_string(&graph.summary), json_string(&graph.stop_reason),
         json_string(&cov.summary()),
         settings.max_depth, settings.max_nodes, settings.max_actions, settings.timeout_secs,
-        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs, settings.loading_timeout_secs, settings.no_new_node_limit, settings.max_scroll_per_template, settings.representative_rows,
+        settings.safe_mode, settings.allow_destructive, settings.allow_external, settings.scroll_edges, settings.launch_timeout_secs, settings.loading_timeout_secs, settings.no_new_node_limit, settings.max_scroll_per_template, settings.representative_rows, settings.memory, settings.fresh, settings.recheck,
     )
 }
 
@@ -1103,17 +1227,24 @@ pub fn report_html(graph: &Graph, settings: &ExploreSettings) -> String {
     let mut h = String::new();
     h.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>TinyDroid exploration: ");
     h.push_str(&html_escape(&graph.label));
-    h.push_str("</title><style>body{font-family:system-ui,sans-serif;background:#0d1526;color:#e6eefc;margin:24px}h1{font-size:22px}.cov{display:flex;gap:10px;flex-wrap:wrap}.cov div{background:#16233f;border:1px solid #2b4470;border-radius:10px;padding:10px 14px}.nodes{display:flex;gap:14px;flex-wrap:wrap}.node{background:#16233f;border:1px solid #2b4470;border-radius:12px;padding:10px;width:230px}.node img{width:100%;border-radius:8px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #2b4470;padding:6px;text-align:left;vertical-align:top}.explored{color:#7ee2a0}.blocked,.needs_input{color:#ffd479}.crash,.external{color:#ff9a9a}.no_op{color:#9ab}.unexplored{color:#cfe0fb}code{color:#b0ffd0;word-break:break-all}small{color:#9db4d8}</style></head><body>");
+    h.push_str("</title><style>body{font-family:system-ui,sans-serif;background:#0d1526;color:#e6eefc;margin:24px}h1{font-size:22px}.cov{display:flex;gap:10px;flex-wrap:wrap}.cov div{background:#16233f;border:1px solid #2b4470;border-radius:10px;padding:10px 14px}.nodes{display:flex;gap:14px;flex-wrap:wrap}.node{background:#16233f;border:1px solid #2b4470;border-radius:12px;padding:10px;width:230px}.node img{width:100%;border-radius:8px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #2b4470;padding:6px;text-align:left;vertical-align:top}.explored,.done_from_memory{color:#7ee2a0}.blocked,.needs_input{color:#ffd479}.crash,.external{color:#ff9a9a}.no_op{color:#9ab}.unexplored{color:#cfe0fb}code{color:#b0ffd0;word-break:break-all}small{color:#9db4d8}</style></head><body>");
     h.push_str(&format!("<h1>Exploration: {}</h1><p>{}</p>", html_escape(&graph.label), html_escape(&graph.summary)));
     h.push_str("<div class=\"cov\">");
     for (k, v) in [("Nodes", cov.nodes), ("Templates", cov.templates), ("Edges", cov.edges), ("Explored", cov.explored),
         ("Blocked", cov.blocked), ("Needs input", cov.needs_input), ("No-op", cov.no_op),
         ("Crash", cov.crash), ("External", cov.external), ("Unexplored", cov.unexplored),
-        ("Max depth", cov.max_depth), ("Actions", cov.actions), ("No-new streak", cov.no_new_node_streak)] {
+        ("Max depth", cov.max_depth), ("Actions", cov.actions), ("No-new streak", cov.no_new_node_streak),
+        ("Pages done %", cov.pages_percent()), ("Buttons done %", cov.buttons_percent()),
+        ("Skipped from memory", cov.skipped_from_memory), ("New discoveries", cov.new_discoveries)] {
         h.push_str(&format!("<div><b>{v}</b><br><small>{k}</small></div>"));
     }
-    h.push_str(&format!("</div><p><small>stop_reason={} safe_mode={} allow_destructive={} allow_external={} max_depth={} max_nodes={} max_actions={} no_new_node_limit={} loading_timeout={}s</small></p>",
-        html_escape(if graph.stop_reason.is_empty() { "running" } else { &graph.stop_reason }), settings.safe_mode, settings.allow_destructive, settings.allow_external,
+    h.push_str(&format!("</div><p><small>stop_reason={} pages_done={}/{} ({}%) buttons_done={}/{} ({}%) skipped_from_memory={} new_discoveries={} memory_loaded=screens:{} edges:{} memory={} fresh={} recheck={} safe_mode={} allow_destructive={} allow_external={} max_depth={} max_nodes={} max_actions={} no_new_node_limit={} loading_timeout={}s</small></p>",
+        html_escape(if graph.stop_reason.is_empty() { "running" } else { &graph.stop_reason }),
+        cov.pages_done, cov.pages_total_known, cov.pages_percent(),
+        cov.buttons_done, cov.buttons_total_known, cov.buttons_percent(),
+        cov.skipped_from_memory, cov.new_discoveries, cov.memory_screens_loaded, cov.memory_edges_loaded,
+        settings.memory, settings.fresh, settings.recheck,
+        settings.safe_mode, settings.allow_destructive, settings.allow_external,
         settings.max_depth, settings.max_nodes, settings.max_actions, settings.no_new_node_limit, settings.loading_timeout_secs));
     h.push_str("<h2>Screens (nodes)</h2><div class=\"nodes\">");
     for n in &graph.nodes {
@@ -1185,7 +1316,7 @@ pub fn encode_state(graph: &Graph, output_dir: &str) -> String {
             n.tree_empty as u8, esc(&n.tree_text), esc(&n.ocr_text),
             n.first_seen_step, n.visit_count, n.edges_discovered as u8));
         // external flag rides in a second line to keep old readers simple
-        out.push_str(&format!("nodex\t{}\t{}\t{}\t{}\n", esc(&n.id), n.external as u8, esc(&n.labels), n.loading_timeout as u8));
+        out.push_str(&format!("nodex\t{}\t{}\t{}\t{}\t{}\t{}\n", esc(&n.id), n.external as u8, esc(&n.labels), n.loading_timeout as u8, n.from_memory as u8, n.memory_verified as u8));
     }
     for e in &graph.edges {
         out.push_str(&format!("edge\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -1197,7 +1328,13 @@ pub fn encode_state(graph: &Graph, output_dir: &str) -> String {
             e.safety.as_str(), e.status.as_str(), esc(&e.result),
             esc(&e.before_frame), esc(&e.after_frame), e.attempts));
     }
+    for e in &graph.edges {
+        out.push_str(&format!("edgex\t{}\t{}\t{}\t{}\t{}\n", esc(&e.id), esc(&e.edge_key), e.from_memory as u8, esc(&e.known_result), esc(&e.known_to_template)));
+    }
     out.push_str(&format!("meta2\t{}\t{}\t{}\t{}\t{}\n", graph.root_pending as u8, esc(&graph.recovery_target), esc(&graph.stop_reason), graph.no_new_node_streak, graph.recovery_failures));
+    out.push_str(&format!("meta3\t{}\t{}\t{}\t{}\t{}\t{}\n", graph.skipped_from_memory, graph.new_discoveries, graph.memory_screens_loaded, graph.memory_edges_loaded,
+        esc(&graph.traversed_keys.iter().cloned().collect::<Vec<_>>().join(",")),
+        esc(&graph.outcome_keys.iter().cloned().collect::<Vec<_>>().join(","))));
     for event in &graph.events { out.push_str(&format!("event\t{}\n", esc(event))); }
     for line in &graph.replay { out.push_str(&format!("replay\t{}\n", esc(line))); }
     out
@@ -1209,6 +1346,8 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
     let mut external: HashMap<String, bool> = HashMap::new();
     let mut labels: HashMap<String, String> = HashMap::new();
     let mut loading_timeouts: HashMap<String, bool> = HashMap::new();
+    let mut node_memory: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut edge_memory: HashMap<String, (String, bool, String, String)> = HashMap::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         match f.first().copied() {
@@ -1229,10 +1368,19 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
                     tree_empty: f[9] == "1", tree_text: unesc(f[10]), ocr_text: unesc(f[11]),
                     first_seen_step: f[12].parse().unwrap_or(0),
                     visit_count: f[13].parse().unwrap_or(0),
-                    edges_discovered: f[14] == "1", external: false, loading_timeout: false, labels: String::new(),
+                    edges_discovered: f[14] == "1", external: false, loading_timeout: false, labels: String::new(), from_memory: false, memory_verified: false,
                 });
             }
-            Some("nodex") if f.len() >= 3 => { external.insert(unesc(f[1]), f[2] == "1"); if f.len() >= 4 { labels.insert(unesc(f[1]), unesc(f[3])); } if f.len() >= 5 { loading_timeouts.insert(unesc(f[1]), f[4] == "1"); } }
+            Some("nodex") if f.len() >= 3 => { external.insert(unesc(f[1]), f[2] == "1"); if f.len() >= 4 { labels.insert(unesc(f[1]), unesc(f[3])); } if f.len() >= 5 { loading_timeouts.insert(unesc(f[1]), f[4] == "1"); } if f.len() >= 7 { node_memory.insert(unesc(f[1]), (f[5] == "1", f[6] == "1")); } }
+            Some("edgex") if f.len() >= 6 => { edge_memory.insert(unesc(f[1]), (unesc(f[2]), f[3] == "1", unesc(f[4]), unesc(f[5]))); }
+            Some("meta3") if f.len() >= 7 => {
+                graph.skipped_from_memory = f[1].parse().unwrap_or(0);
+                graph.new_discoveries = f[2].parse().unwrap_or(0);
+                graph.memory_screens_loaded = f[3].parse().unwrap_or(0);
+                graph.memory_edges_loaded = f[4].parse().unwrap_or(0);
+                graph.traversed_keys = unesc(f[5]).split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
+                graph.outcome_keys = unesc(f[6]).split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect();
+            }
             Some("meta2") if f.len() >= 3 => { graph.root_pending = f[1] == "1"; graph.recovery_target = unesc(f[2]); if f.len() >= 6 { graph.stop_reason = unesc(f[3]); graph.no_new_node_streak = f[4].parse().unwrap_or(0); graph.recovery_failures = f[5].parse().unwrap_or(0); } }
             Some("edge") if f.len() >= 18 => {
                 let b: Vec<f32> = f[10].split(',').map(|v| v.parse().unwrap_or(0.)).collect();
@@ -1252,6 +1400,8 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
                     safety: Safety::parse(f[12]), status: EdgeStatus::parse(f[13]),
                     result: unesc(f[14]), before_frame: unesc(f[15]),
                     after_frame: unesc(f[16]), attempts: f[17].parse().unwrap_or(0),
+                    edge_key: String::new(), from_memory: false,
+                    known_result: String::new(), known_to_template: String::new(),
                 });
             }
             Some("event") if f.len() >= 2 => graph.events.push(unesc(f[1])),
@@ -1263,6 +1413,23 @@ pub fn decode_state(text: &str) -> Option<(Graph, String)> {
         if let Some(v) = external.get(&node.id) { node.external = *v; }
         if let Some(v) = labels.get(&node.id) { node.labels = v.clone(); }
         if let Some(v) = loading_timeouts.get(&node.id) { node.loading_timeout = *v; }
+        if let Some((from_memory, verified)) = node_memory.get(&node.id) {
+            node.from_memory = *from_memory;
+            node.memory_verified = *verified;
+        }
+    }
+    for edge in graph.edges.iter_mut() {
+        if let Some((key, from_memory, known_result, known_to)) = edge_memory.get(&edge.id) {
+            edge.edge_key = key.clone();
+            edge.from_memory = *from_memory;
+            edge.known_result = known_result.clone();
+            edge.known_to_template = known_to.clone();
+        }
+        if edge.edge_key.is_empty() {
+            if let Some(node) = graph.nodes.iter().find(|n| n.id == edge.from) {
+                edge.edge_key = edge_key(&node.template_key, &edge.label, &edge.source, &edge.selector);
+            }
+        }
     }
     if graph.label.is_empty() && graph.nodes.is_empty() { return None; }
     Some((graph, output_dir))
@@ -1357,7 +1524,7 @@ mod tests {
             title: id.into(), package: String::new(), activity: String::new(), depth,
             screenshot: format!("nodes/{id}.jpg"), tree_empty: true,
             tree_text: String::new(), ocr_text: String::new(),
-            first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false, loading_timeout: false, labels: String::new(),
+            first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false, loading_timeout: false, labels: String::new(), from_memory: false, memory_verified: false,
         }
     }
     fn edge(id: &str, from: &str, to: Option<&str>, status: EdgeStatus) -> EdgeRecord {
@@ -1367,7 +1534,8 @@ mod tests {
             action_json: "{\"tool\":\"tap\",\"x\":1,\"y\":2}".into(),
             selector: Selector::default(), safety: Safety::Safe, status,
             result: String::new(), before_frame: String::new(), after_frame: String::new(),
-            attempts: 0,
+            attempts: 0, edge_key: String::new(), from_memory: false,
+            known_result: String::new(), known_to_template: String::new(),
         }
     }
 
@@ -1472,7 +1640,7 @@ mod volatile_tests {
             title: "Contacts".into(), package: String::new(), activity: String::new(), depth: 0,
             screenshot: String::new(), tree_empty: true, tree_text: String::new(), ocr_text: String::new(),
             first_seen_step: 0, visit_count: 1, edges_discovered: true, external: false, loading_timeout: false,
-            labels: "new|search contacts|alexander jones".into(),
+            labels: "new|search contacts|alexander jones".into(), from_memory: false, memory_verified: false,
         };
         g.nodes.push(n.clone());
         n.id = "screen_0002".into();
@@ -1581,7 +1749,7 @@ mod stopping_tests {
             title: id.into(), package: String::new(), activity: String::new(), depth,
             screenshot: String::new(), tree_empty: true, tree_text: String::new(),
             ocr_text: String::new(), first_seen_step: 0, visit_count: 1,
-            edges_discovered: true, external: false, loading_timeout: false, labels: String::new(),
+            edges_discovered: true, external: false, loading_timeout: false, labels: String::new(), from_memory: false, memory_verified: false,
         }
     }
     fn stop_edge(id: &str, from: &str, label: &str, source: &str, status: EdgeStatus) -> EdgeRecord {
@@ -1590,8 +1758,82 @@ mod stopping_tests {
             source: source.into(), action_json: "{\"tool\":\"tap\",\"x\":1,\"y\":2}".into(),
             selector: Selector::default(), safety: Safety::Safe, status,
             result: String::new(), before_frame: String::new(), after_frame: String::new(),
-            attempts: 0,
+            attempts: 0, edge_key: String::new(), from_memory: false,
+            known_result: String::new(), known_to_template: String::new(),
         }
+    }
+
+    #[test]
+    fn memory_edge_key_page_done_vector_match_and_no_repeat() {
+        let selector = Selector {
+            element_id: String::new(), tree_text: String::new(), ocr_text: "NEW".into(),
+            bounds: Bounds { left: 560., top: 80., right: 680., bottom: 160. },
+            relative: (0.86, 0.09),
+        };
+        let key_a = edge_key("tpl-list", "NEW", "ocr", &selector);
+        let mut shifted = selector.clone();
+        shifted.bounds.left += 4.; shifted.bounds.right += 4.; shifted.relative.0 += 0.01;
+        assert_eq!(key_a, edge_key("tpl-list", "NEW", "ocr", &shifted), "small layout shift keeps key");
+        assert_ne!(key_a, edge_key("tpl-list", "Search", "ocr", &selector));
+        assert_ne!(key_a, edge_key("tpl-other", "NEW", "ocr", &selector));
+
+        // Known page + done button: page done, coverage 100%, and the
+        // traversed guard keeps the same button out of the frontier.
+        let mut g = Graph { label: "Contacts".into(), current_node: "screen_0001".into(),
+            skipped_from_memory: 1, memory_screens_loaded: 1, memory_edges_loaded: 1,
+            ..Default::default() };
+        let mut page = stop_node("screen_0001", "tpl-list", 0);
+        page.title = "CONTACTS".into();
+        page.labels = "NEW|Search|Alexander Jones".into();
+        page.ocr_text = "contacts new search alexander jones".into();
+        page.from_memory = true;
+        g.nodes.push(page);
+        let mut done_edge = stop_edge("edge_0001", "screen_0001", "NEW", "ocr", EdgeStatus::DoneFromMemory);
+        done_edge.edge_key = key_a.clone();
+        done_edge.from_memory = true;
+        done_edge.known_result = "new_screen: Add Contact".into();
+        g.edges.push(done_edge);
+        assert!(g.page_done("screen_0001"));
+        assert_eq!(g.page_coverage("screen_0001"), (1, 1));
+        let cov = g.coverage();
+        assert_eq!((cov.pages_done, cov.pages_total_known, cov.pages_percent()), (1, 1, 100));
+        assert_eq!((cov.buttons_done, cov.buttons_total_known, cov.buttons_percent()), (1, 1, 100));
+        assert_eq!(cov.skipped_from_memory, 1);
+        assert!(cov.summary().contains("pages_done=1/1 (100%)"), "{}", cov.summary());
+        assert_eq!(g.stop_decision(&ExploreSettings::default()), Some(StopReason::FrontierEmpty));
+
+        // Vector match: fingerprint and template both moved, text is near.
+        let labels = vec!["NEW".into(), "Search".into(), "Alexander Jones".into()];
+        let (node, kind, score) = g.matching_node_scored("fp-changed", "tpl-changed", &labels,
+            "contacts new search alexander jones").expect("vector match");
+        assert_eq!(node.id, "screen_0001");
+        assert_eq!(kind, "vector");
+        assert!(score >= 0.82, "score {score}");
+        // Materially different page does not match.
+        assert!(g.matching_node_scored("fp-x", "tpl-x",
+            &["Checkout".into(), "Payment".into()], "checkout payment card billing").is_none());
+
+        // No-repeat: an unexplored duplicate of a traversed button on the
+        // same template is not offered again unless recheck is on.
+        let mut dup = stop_edge("edge_0002", "screen_0001", "NEW", "ocr", EdgeStatus::Unexplored);
+        dup.edge_key = key_a.clone();
+        g.edges.push(dup);
+        g.traversed_keys.insert(format!("tpl-list|{key_a}"));
+        assert_eq!(g.next_edge(&ExploreSettings::default()), None);
+        let recheck = ExploreSettings { recheck: true, ..Default::default() };
+        assert_eq!(g.next_edge(&recheck).as_deref(), Some("edge_0002"));
+
+        // State round-trip keeps memory counts and traversed keys.
+        let (back, _) = decode_state(&encode_state(&g, "runs/x")).unwrap();
+        assert_eq!(back.skipped_from_memory, 1);
+        assert_eq!(back.memory_screens_loaded, 1);
+        assert!(back.traversed_keys.contains(&format!("tpl-list|{key_a}")));
+        assert!(back.edges[0].from_memory);
+        assert_eq!(back.edges[0].known_result, "new_screen: Add Contact");
+        let json = graph_json(&g, &ExploreSettings::default());
+        assert!(json.contains("\"skipped_from_memory\":1"), "{json}");
+        assert!(json.contains("\"buttons_percent\":50"), "{json}");
+        assert!(report_html(&g, &ExploreSettings::default()).contains("Skipped from memory"));
     }
 
     #[test]

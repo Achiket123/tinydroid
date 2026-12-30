@@ -77,6 +77,15 @@ explore:
   no_new_node_limit: 12
   max_scroll_per_template: 2
   representative_rows: 3
+  # Persistent Turso app memory (uses the memory: DB below): known pages
+  # and buttons are loaded before exploring, done buttons are skipped
+  # with their known outcome, and only new/changed buttons are clicked.
+  # Coverage (pages done %, buttons done %) is logged and reported.
+  memory: true
+  # fresh: ignore loaded memory for one run (DB kept). recheck: re-click
+  # known explored/no-op buttons instead of skipping them.
+  fresh: false
+  recheck: false
 
 vision: true
 consent_screenshots: true

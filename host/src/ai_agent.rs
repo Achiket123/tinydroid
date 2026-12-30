@@ -140,7 +140,47 @@ CREATE TABLE IF NOT EXISTS proven_paths(id INTEGER PRIMARY KEY, goal_hash TEXT N
 CREATE INDEX IF NOT EXISTS proven_lookup ON proven_paths(goal_hash, task, screen_hash);
 CREATE TABLE IF NOT EXISTS explore_nodes(run_id TEXT NOT NULL, node_id TEXT NOT NULL, fingerprint TEXT NOT NULL, template_key TEXT, title TEXT, depth INTEGER, screenshot TEXT, PRIMARY KEY(run_id, node_id));
 CREATE TABLE IF NOT EXISTS explore_edges(run_id TEXT NOT NULL, edge_id TEXT NOT NULL, from_node TEXT, to_node TEXT, label TEXT, source TEXT, safety TEXT, status TEXT, result TEXT, action_json TEXT, PRIMARY KEY(run_id, edge_id));
+CREATE TABLE IF NOT EXISTS app_screens(package TEXT NOT NULL, app_label TEXT, template_key TEXT NOT NULL, fingerprint TEXT, title TEXT, activity TEXT, labels TEXT, text_summary TEXT, embedding F32_BLOB(128), screenshot TEXT, depth INTEGER NOT NULL DEFAULT 0, tree_empty INTEGER NOT NULL DEFAULT 0, external INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, edges_total INTEGER NOT NULL DEFAULT 0, edges_done INTEGER NOT NULL DEFAULT 0, visit_count INTEGER NOT NULL DEFAULT 1, first_seen INTEGER NOT NULL DEFAULT (unixepoch()), last_seen INTEGER NOT NULL DEFAULT (unixepoch()), last_run_id TEXT, PRIMARY KEY(package, template_key));
+CREATE INDEX IF NOT EXISTS app_screens_vec ON app_screens(libsql_vector_idx(embedding, 'metric=cosine'));
+CREATE TABLE IF NOT EXISTS app_edges(package TEXT NOT NULL, edge_key TEXT NOT NULL, from_template TEXT NOT NULL, from_fingerprint TEXT, label TEXT, source TEXT, safety TEXT, action_json TEXT, selector_json TEXT, status TEXT, result TEXT, to_template TEXT, to_fingerprint TEXT, attempts INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0, noops INTEGER NOT NULL DEFAULT 0, crashes INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, before_frame TEXT, after_frame TEXT, first_seen INTEGER NOT NULL DEFAULT (unixepoch()), last_seen INTEGER NOT NULL DEFAULT (unixepoch()), last_run_id TEXT, embedding F32_BLOB(128), PRIMARY KEY(package, edge_key));
+CREATE INDEX IF NOT EXISTS app_edges_vec ON app_edges(libsql_vector_idx(embedding, 'metric=cosine'));
+CREATE INDEX IF NOT EXISTS app_edges_from ON app_edges(package, from_template);
+CREATE TABLE IF NOT EXISTS app_runs(run_id TEXT PRIMARY KEY, package TEXT, app_label TEXT, started_ms INTEGER, finished INTEGER NOT NULL DEFAULT 0, stop_reason TEXT, summary TEXT, nodes INTEGER NOT NULL DEFAULT 0, templates INTEGER NOT NULL DEFAULT 0, edges INTEGER NOT NULL DEFAULT 0, explored INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0, needs_input INTEGER NOT NULL DEFAULT 0, skipped_from_memory INTEGER NOT NULL DEFAULT 0, new_discoveries INTEGER NOT NULL DEFAULT 0, pages_done INTEGER NOT NULL DEFAULT 0, pages_total INTEGER NOT NULL DEFAULT 0, buttons_done INTEGER NOT NULL DEFAULT 0, buttons_total INTEGER NOT NULL DEFAULT 0, coverage_percent INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT (unixepoch()));
 ";
+
+/// One known page from persistent explore memory.
+#[derive(Clone, Debug, Default)]
+pub struct AppScreenMemory {
+    pub package: String, pub app_label: String, pub template_key: String,
+    pub fingerprint: String, pub title: String, pub activity: String,
+    pub labels: String, pub text_summary: String, pub screenshot: String,
+    pub depth: usize, pub tree_empty: bool, pub external: bool, pub done: bool,
+    pub edges_total: usize, pub edges_done: usize, pub visit_count: usize,
+}
+/// One known button + what happened when it was clicked.
+#[derive(Clone, Debug, Default)]
+pub struct AppEdgeMemory {
+    pub package: String, pub edge_key: String, pub from_template: String,
+    pub from_fingerprint: String, pub label: String, pub source: String,
+    pub safety: String, pub action_json: String, pub selector_json: String,
+    pub status: String, pub result: String, pub to_template: String,
+    pub to_fingerprint: String, pub attempts: usize, pub successes: usize,
+    pub noops: usize, pub crashes: usize, pub done: bool,
+    pub before_frame: String, pub after_frame: String,
+}
+#[derive(Clone, Debug, Default)]
+pub struct ExploreMemoryLoad {
+    pub screens: Vec<AppScreenMemory>,
+    pub edges: Vec<AppEdgeMemory>,
+}
+impl ExploreMemoryLoad {
+    pub fn done_screens(&self) -> usize { self.screens.iter().filter(|s| s.done && !s.external).count() }
+    pub fn done_edges(&self) -> usize { self.edges.iter().filter(|e| e.done).count() }
+    pub fn coverage_percent(&self) -> usize {
+        let total = self.screens.iter().filter(|s| !s.external).count() + self.edges.len();
+        if total == 0 { 0 } else { (self.done_screens() + self.done_edges()) * 100 / total }
+    }
+}
 
 pub struct Memory {
     pub path: Option<String>,
@@ -283,6 +323,131 @@ impl Memory {
         self.exec("INSERT OR REPLACE INTO explore_edges(run_id,edge_id,from_node,to_node,label,source,safety,status,result,action_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             libsql::params![run_id.to_string(), edge_id.to_string(), from_node.to_string(), to_node.to_string(), label.to_string(), source.to_string(), safety.to_string(), status.to_string(), result.to_string(), action_json.to_string()]);
     }
+
+    pub fn has_db(&self) -> bool { self.conn.is_some() }
+    /// Load every known page/button for this app (package key, or the app
+    /// label when no package is known). Empty when no DB / first run.
+    pub fn load_explore_memory(&self, package: &str) -> ExploreMemoryLoad {
+        let mut load = ExploreMemoryLoad::default();
+        let (Some(rt), Some(conn)) = (&self.rt, &self.conn) else { return load };
+        let package = package.to_string();
+        let (screens, edges) = rt.block_on(async {
+            let mut screens = Vec::new();
+            if let Ok(mut rows) = conn.query(
+                "SELECT package,COALESCE(app_label,''),template_key,COALESCE(fingerprint,''),COALESCE(title,''),COALESCE(activity,''),COALESCE(labels,''),COALESCE(text_summary,''),COALESCE(screenshot,''),depth,tree_empty,external,done,edges_total,edges_done,visit_count FROM app_screens WHERE package=?1 ORDER BY depth, first_seen",
+                libsql::params![package.clone()],
+            ).await {
+                while let Ok(Some(row)) = rows.next().await {
+                    let t = |i: i32| row.get::<String>(i).unwrap_or_default();
+                    let n = |i: i32| row.get::<i64>(i).unwrap_or(0).max(0) as usize;
+                    screens.push(AppScreenMemory {
+                        package: t(0), app_label: t(1), template_key: t(2), fingerprint: t(3),
+                        title: t(4), activity: t(5), labels: t(6), text_summary: t(7),
+                        screenshot: t(8), depth: n(9), tree_empty: n(10) != 0,
+                        external: n(11) != 0, done: n(12) != 0, edges_total: n(13),
+                        edges_done: n(14), visit_count: n(15),
+                    });
+                }
+            }
+            let mut edges = Vec::new();
+            if let Ok(mut rows) = conn.query(
+                "SELECT package,edge_key,from_template,COALESCE(from_fingerprint,''),COALESCE(label,''),COALESCE(source,''),COALESCE(safety,''),COALESCE(action_json,''),COALESCE(selector_json,''),COALESCE(status,''),COALESCE(result,''),COALESCE(to_template,''),COALESCE(to_fingerprint,''),attempts,successes,noops,crashes,done,COALESCE(before_frame,''),COALESCE(after_frame,'') FROM app_edges WHERE package=?1 ORDER BY first_seen",
+                libsql::params![package],
+            ).await {
+                while let Ok(Some(row)) = rows.next().await {
+                    let t = |i: i32| row.get::<String>(i).unwrap_or_default();
+                    let n = |i: i32| row.get::<i64>(i).unwrap_or(0).max(0) as usize;
+                    edges.push(AppEdgeMemory {
+                        package: t(0), edge_key: t(1), from_template: t(2), from_fingerprint: t(3),
+                        label: t(4), source: t(5), safety: t(6), action_json: t(7),
+                        selector_json: t(8), status: t(9), result: t(10), to_template: t(11),
+                        to_fingerprint: t(12), attempts: n(13), successes: n(14), noops: n(15),
+                        crashes: n(16), done: n(17) != 0, before_frame: t(18), after_frame: t(19),
+                    });
+                }
+            }
+            (screens, edges)
+        });
+        load.screens = screens;
+        load.edges = edges;
+        load
+    }
+    /// Upsert one page: this page is known, this much of it is done.
+    pub fn record_app_screen(&mut self, run_id: &str, screen: &AppScreenMemory) {
+        let text = if screen.text_summary.is_empty() {
+            format!("{} {}", screen.title, screen.labels.replace('|', " "))
+        } else { screen.text_summary.clone() };
+        self.exec(
+            "INSERT INTO app_screens(package,app_label,template_key,fingerprint,title,activity,labels,text_summary,embedding,screenshot,depth,tree_empty,external,done,edges_total,edges_done,visit_count,last_run_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,vector(?9),?10,?11,?12,?13,?14,?15,?16,1,?17) \
+             ON CONFLICT(package,template_key) DO UPDATE SET app_label=excluded.app_label,fingerprint=excluded.fingerprint,title=excluded.title,activity=excluded.activity,labels=excluded.labels,text_summary=excluded.text_summary,embedding=excluded.embedding,screenshot=excluded.screenshot,depth=MIN(depth,excluded.depth),tree_empty=excluded.tree_empty,external=excluded.external,done=excluded.done,edges_total=excluded.edges_total,edges_done=excluded.edges_done,visit_count=visit_count+1,last_seen=unixepoch(),last_run_id=excluded.last_run_id",
+            libsql::params![
+                screen.package.clone(), screen.app_label.clone(), screen.template_key.clone(),
+                screen.fingerprint.clone(), screen.title.clone(), screen.activity.clone(),
+                screen.labels.clone(), text.clone(), vector_json(&embed(&text)),
+                screen.screenshot.clone(), screen.depth as i64, screen.tree_empty as i64,
+                screen.external as i64, screen.done as i64, screen.edges_total as i64,
+                screen.edges_done as i64, run_id.to_string(),
+            ],
+        );
+    }
+    /// Upsert one button outcome: this button was clicked, this happened.
+    /// `count_attempt` is true only for a real traversal, so discovery and
+    /// done-from-memory skips never inflate attempts/success counters.
+    pub fn record_app_edge(&mut self, run_id: &str, edge: &AppEdgeMemory, count_attempt: bool) {
+        let (attempt, success, noop, crash) = if count_attempt {
+            (1i64,
+             matches!(edge.status.as_str(), "explored" | "external") as i64,
+             (edge.status == "no_op") as i64,
+             (edge.status == "crash") as i64)
+        } else { (0, 0, 0, 0) };
+        let text = format!("{} {} {} {}", edge.label, edge.source, edge.safety, edge.result);
+        self.exec(
+            "INSERT INTO app_edges(package,edge_key,from_template,from_fingerprint,label,source,safety,action_json,selector_json,status,result,to_template,to_fingerprint,attempts,successes,noops,crashes,done,before_frame,after_frame,last_run_id,embedding) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,vector(?22)) \
+             ON CONFLICT(package,edge_key) DO UPDATE SET from_template=excluded.from_template,from_fingerprint=excluded.from_fingerprint,label=excluded.label,source=excluded.source,safety=excluded.safety,action_json=excluded.action_json,selector_json=excluded.selector_json,status=excluded.status,result=excluded.result,to_template=excluded.to_template,to_fingerprint=excluded.to_fingerprint,attempts=attempts+excluded.attempts,successes=successes+excluded.successes,noops=noops+excluded.noops,crashes=crashes+excluded.crashes,done=excluded.done,before_frame=excluded.before_frame,after_frame=excluded.after_frame,last_seen=unixepoch(),last_run_id=excluded.last_run_id,embedding=excluded.embedding",
+            libsql::params![
+                edge.package.clone(), edge.edge_key.clone(), edge.from_template.clone(),
+                edge.from_fingerprint.clone(), edge.label.clone(), edge.source.clone(),
+                edge.safety.clone(), edge.action_json.clone(), edge.selector_json.clone(),
+                edge.status.clone(), edge.result.clone(), edge.to_template.clone(),
+                edge.to_fingerprint.clone(), attempt, success, noop, crash,
+                edge.done as i64, edge.before_frame.clone(), edge.after_frame.clone(),
+                run_id.to_string(), vector_json(&embed(&text)),
+            ],
+        );
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_app_run(&mut self, run_id: &str, package: &str, app_label: &str, started_ms: u128,
+        finished: bool, stop_reason: &str, summary: &str, nodes: usize, templates: usize,
+        edges: usize, explored: usize, blocked: usize, needs_input: usize,
+        skipped_from_memory: usize, new_discoveries: usize, pages_done: usize,
+        pages_total: usize, buttons_done: usize, buttons_total: usize) {
+        let coverage = if pages_total + buttons_total == 0 { 0 }
+            else { (pages_done + buttons_done) * 100 / (pages_total + buttons_total) };
+        self.exec(
+            "INSERT INTO app_runs(run_id,package,app_label,started_ms,finished,stop_reason,summary,nodes,templates,edges,explored,blocked,needs_input,skipped_from_memory,new_discoveries,pages_done,pages_total,buttons_done,buttons_total,coverage_percent) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20) \
+             ON CONFLICT(run_id) DO UPDATE SET finished=excluded.finished,stop_reason=excluded.stop_reason,summary=excluded.summary,nodes=excluded.nodes,templates=excluded.templates,edges=excluded.edges,explored=excluded.explored,blocked=excluded.blocked,needs_input=excluded.needs_input,skipped_from_memory=excluded.skipped_from_memory,new_discoveries=excluded.new_discoveries,pages_done=excluded.pages_done,pages_total=excluded.pages_total,buttons_done=excluded.buttons_done,buttons_total=excluded.buttons_total,coverage_percent=excluded.coverage_percent,updated=unixepoch()",
+            libsql::params![
+                run_id.to_string(), package.to_string(), app_label.to_string(),
+                started_ms as i64, finished as i64, stop_reason.to_string(), summary.to_string(),
+                nodes as i64, templates as i64, edges as i64, explored as i64, blocked as i64,
+                needs_input as i64, skipped_from_memory as i64, new_discoveries as i64,
+                pages_done as i64, pages_total as i64, buttons_done as i64, buttons_total as i64,
+                coverage as i64,
+            ],
+        );
+    }
+    /// Vector nearest known page for this app (libSQL cosine index), scored
+    /// in Rust against the stored text so the caller gets a real cosine.
+    pub fn similar_app_screen(&self, package: &str, text: &str) -> Option<(f32, AppScreenMemory)> {
+        let load = self.load_explore_memory(package);
+        let qv = embed(text);
+        load.screens.into_iter().filter(|s| !s.external).map(|s| {
+            let stored = if s.text_summary.is_empty() {
+                format!("{} {}", s.title, s.labels.replace('|', " "))
+            } else { s.text_summary.clone() };
+            (cosine(&qv, &embed(&stored)), s)
+        }).max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    }
     pub fn graph_summary(&self) -> String {
         if self.conn.is_none() { return format!("memory: {} entries (in-memory/JSONL)", self.entries.len()); }
         let count = |sql: &str| self.query_text(sql).unwrap_or_else(|| "0".into());
@@ -384,6 +549,59 @@ mod tests {
         assert_eq!(m.proven_action("open contacts", "Open", "screen1").as_deref(), Some("{\"tool\":\"tap\",\"x\":1,\"y\":2}"));
         assert!(m.proven_action("open contacts", "Open", "other").is_none());
         assert!(m.graph_summary().contains("proven 1"), "{}", m.graph_summary());
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test] fn explore_memory_roundtrips_pages_buttons_and_runs() {
+        let dir = std::env::temp_dir().join(format!("tinydroid-explore-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memory.jsonl").to_string_lossy().into_owned();
+        let mut m = Memory::load(Some(path.clone()));
+        assert!(m.has_db());
+        assert!(m.load_explore_memory("com.example.contacts_manager").screens.is_empty());
+        let screen = AppScreenMemory {
+            package: "com.example.contacts_manager".into(), app_label: "Contacts manager".into(),
+            template_key: "tpl-list".into(), fingerprint: "fp-list".into(), title: "CONTACTS".into(),
+            activity: "com.example.contacts_manager/.MainActivity".into(),
+            labels: "NEW|Search|Alexander Jones".into(),
+            text_summary: "contacts new search alexander jones".into(),
+            screenshot: "runs/x/nodes/screen_0001.jpg".into(), depth: 0, tree_empty: true,
+            external: false, done: true, edges_total: 2, edges_done: 2, visit_count: 1,
+        };
+        m.record_app_screen("runs/x", &screen);
+        let edge = AppEdgeMemory {
+            package: screen.package.clone(), edge_key: "key-new".into(),
+            from_template: "tpl-list".into(), from_fingerprint: "fp-list".into(),
+            label: "NEW".into(), source: "ocr".into(), safety: "safe".into(),
+            action_json: "{\"tool\":\"tap\",\"x\":620,\"y\":120}".into(),
+            selector_json: "{\"element_id\":\"\",\"tree_text\":\"\",\"ocr_text\":\"NEW\",\"bounds\":[560,80,680,160],\"relative\":[0.8600,0.0900]}".into(),
+            status: "explored".into(), result: "new_screen: Add Contact".into(),
+            to_template: "tpl-add".into(), to_fingerprint: "fp-add".into(),
+            attempts: 1, successes: 0, noops: 0, crashes: 0, done: true,
+            before_frame: "runs/x/edges/edge_0001-before.jpg".into(),
+            after_frame: "runs/x/edges/edge_0001-after.jpg".into(),
+        };
+        m.record_app_edge("runs/x", &edge, true);
+        // Discovery/skip upsert must not inflate attempt counters.
+        m.record_app_edge("runs/x", &edge, false);
+        m.record_app_run("runs/x", &screen.package, "Contacts manager", 123, true,
+            "frontier_empty", "explored", 2, 2, 2, 1, 0, 0, 0, 4, 1, 1, 2, 2);
+        drop(m);
+        // Reload from the same DB file: this is the second explore run.
+        let m = Memory::load(Some(path));
+        let load = m.load_explore_memory("com.example.contacts_manager");
+        assert_eq!(load.screens.len(), 1);
+        assert_eq!(load.edges.len(), 1);
+        assert!(load.screens[0].done);
+        assert_eq!(load.edges[0].label, "NEW");
+        assert_eq!(load.edges[0].result, "new_screen: Add Contact");
+        assert_eq!(load.edges[0].attempts, 1, "skip upsert must not recount");
+        assert_eq!(load.edges[0].successes, 1);
+        assert_eq!(load.coverage_percent(), 100);
+        let (score, found) = m.similar_app_screen("com.example.contacts_manager", "contacts search new alexander").unwrap();
+        assert!(score > 0.5, "vector score {score}");
+        assert_eq!(found.template_key, "tpl-list");
+        assert!(m.load_explore_memory("com.other.app").screens.is_empty());
         drop(m);
         let _ = std::fs::remove_dir_all(&dir);
     }

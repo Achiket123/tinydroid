@@ -212,6 +212,12 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --explore-launch-timeout SECS / --ai-launch-timeout SECS
   --explore-loading-timeout SECS (default 20) / --explore-no-new-node-limit N (default 12)
   --explore-max-scroll-per-template N (default 2) / --explore-representative-rows N (default 3)
+  --explore-memory / --no-explore-memory
+                   persistent Turso app memory (default on when memory: is configured):
+                   known pages/buttons are loaded, done buttons skipped with known outcome,
+                   only new/changed buttons are clicked; coverage % is logged/reported
+  --explore-fresh  ignore loaded explore memory for this run (DB is kept, outcomes still recorded)
+  --explore-recheck re-click known explored/no-op buttons instead of skipping them
                    explore defaults: depth 4, nodes 30, actions 60, timeout 300s; stops on
                    frontier_empty/saturated/no_new_node_streak/caps/timeout/loading_timeout;
                    safe mode on: destructive/caution/external/needs-input edges recorded, not tapped.
@@ -382,6 +388,9 @@ fn main() {
             if let Some(v) = c.explore_no_new_node_limit { o.explore.no_new_node_limit = v.clamp(1, 500); }
             if let Some(v) = c.explore_max_scroll_per_template { o.explore.max_scroll_per_template = v.min(20); }
             if let Some(v) = c.explore_representative_rows { o.explore.representative_rows = v.clamp(1, 20); }
+            if let Some(v) = c.explore_memory { o.explore.memory = v; }
+            if let Some(v) = c.explore_fresh { o.explore.fresh = v; }
+            if let Some(v) = c.explore_recheck { o.explore.recheck = v; }
             if let Some(v) = c.launch_timeout_secs { o.ai_launch_timeout_secs = v.clamp(5, 180); o.explore.launch_timeout_secs = v.clamp(5, 180); }
             if c.package.is_some() { o.ai_package = c.package; }
             if c.report.is_some() { o.ai_report = c.report; }
@@ -480,6 +489,10 @@ fn main() {
             "--explore-no-new-node-limit" | "--ai-explore-no-new-node-limit" => o.explore.no_new_node_limit = v.parse().unwrap_or(12).clamp(1, 500),
             "--explore-max-scroll-per-template" | "--ai-explore-max-scroll-per-template" => o.explore.max_scroll_per_template = v.parse().unwrap_or(2).min(20),
             "--explore-representative-rows" | "--explore-row-limit" | "--ai-explore-representative-rows" => o.explore.representative_rows = v.parse().unwrap_or(3).clamp(1, 20),
+            "--explore-memory" => { o.explore.memory = true; i -= 1; }
+            "--no-explore-memory" => { o.explore.memory = false; i -= 1; }
+            "--explore-fresh" => { o.explore.fresh = true; i -= 1; }
+            "--explore-recheck" => { o.explore.recheck = true; i -= 1; }
             "--ai-launch-timeout" | "--launch-timeout" => { o.ai_launch_timeout_secs = v.parse().unwrap_or(30).clamp(5, 180); o.explore.launch_timeout_secs = o.ai_launch_timeout_secs; }
             "--ai-explore" => { ai_command = true; o.script = format!("explore {}", if v.is_empty() || v.starts_with("--") { i -= 1; "app".to_string() } else { v }); }
             "--sys" => o.sys = v,

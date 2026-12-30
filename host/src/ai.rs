@@ -1,4 +1,4 @@
-use crate::ai_agent::{Assertion, Memory, Report as AgentReport, StepRecord, Task, hash_text};
+use crate::ai_agent::{AppEdgeMemory, AppScreenMemory, Assertion, Memory, Report as AgentReport, StepRecord, Task, hash_text};
 use crate::ai_explore::{self, EdgeRecord, EdgeStatus, ExploreSettings, Graph, NodeRecord, Safety, StopReason};
 use crate::ai_http;
 use crate::ai_ocr::{self, OcrError, OcrMode, OcrResult};
@@ -1770,7 +1770,11 @@ struct ScreenObs {
 impl ScreenObs {
     fn all_text(&self) -> String { format!("{} {}", self.tree_text, self.ocr_text) }
     fn match_id(&self, graph: &Graph) -> Option<String> {
-        graph.matching_node(&self.fingerprint, &self.template_key, &self.labels).map(|n| n.id.clone())
+        self.match_info(graph).map(|(id, _, _)| id)
+    }
+    fn match_info(&self, graph: &Graph) -> Option<(String, &'static str, f32)> {
+        graph.matching_node_scored(&self.fingerprint, &self.template_key, &self.labels, &self.all_text())
+            .map(|(n, kind, score)| (n.id.clone(), kind, score))
     }
     fn is_target(&self, package: &str) -> bool {
         !self.launcher && self.meaningful
@@ -1803,8 +1807,29 @@ fn masked_ocr_hash(ocr: Option<&OcrResult>, height: usize) -> String {
     hash_text(&parts.join("|"))
 }
 
+fn selector_from_json(text: &str) -> ai_explore::Selector {
+    let nums = |key: &str| -> Vec<f32> {
+        let Some(rest) = text.split(&format!("\"{key}\":[")).nth(1) else { return Vec::new() };
+        let Some(inner) = rest.split(']').next() else { return Vec::new() };
+        inner.split(',').filter_map(|v| v.trim().parse().ok()).collect()
+    };
+    let b = nums("bounds");
+    let r = nums("relative");
+    ai_explore::Selector {
+        element_id: ai_http::json_field(text, "element_id").unwrap_or_default(),
+        tree_text: ai_http::json_field(text, "tree_text").unwrap_or_default(),
+        ocr_text: ai_http::json_field(text, "ocr_text").unwrap_or_default(),
+        bounds: ai_explore::Bounds {
+            left: b.first().copied().unwrap_or(0.), top: b.get(1).copied().unwrap_or(0.),
+            right: b.get(2).copied().unwrap_or(0.), bottom: b.get(3).copied().unwrap_or(0.),
+        },
+        relative: (r.first().copied().unwrap_or(0.), r.get(1).copied().unwrap_or(0.)),
+    }
+}
+
 struct Explorer {
     graph: Graph,
+    app_key: String,
     dir: std::path::PathBuf,
     settings: ExploreSettings,
     memory: Memory,
@@ -1838,6 +1863,165 @@ impl Explorer {
     fn save_frame(&self, obs: &ScreenObs, rel: &str) {
         let (_, _, jpeg) = encode_sized(&obs.captured.clean_pixels, obs.captured.width, obs.captured.height, 720, 55, 160 * 1024);
         if !jpeg.is_empty() { let _ = std::fs::write(self.dir.join(rel), jpeg); }
+    }
+    fn record_screen_memory(&mut self, node_id: &str) {
+        if !self.settings.memory { return; }
+        let Some(node) = self.graph.node(node_id).cloned() else { return };
+        let (done_buttons, total_buttons) = self.graph.page_coverage(node_id);
+        let labels: Vec<String> = node.labels.split('|').map(|x| x.to_string()).collect();
+        let screen = AppScreenMemory {
+            package: self.app_key.clone(),
+            app_label: self.graph.label.clone(),
+            template_key: node.template_key.clone(),
+            fingerprint: node.fingerprint.clone(),
+            title: node.title.clone(),
+            activity: node.activity.clone(),
+            labels: node.labels.clone(),
+            text_summary: ai_explore::screen_memory_text(&node.title, &labels, &node.tree_text, &node.ocr_text),
+            screenshot: self.dir.join(&node.screenshot).to_string_lossy().into_owned(),
+            depth: node.depth,
+            tree_empty: node.tree_empty,
+            external: node.external,
+            done: self.graph.page_done(node_id),
+            edges_total: total_buttons,
+            edges_done: done_buttons,
+            visit_count: node.visit_count,
+        };
+        let run_id = self.dir.to_string_lossy().into_owned();
+        self.memory.record_app_screen(&run_id, &screen);
+    }
+    fn record_edge_memory(&mut self, edge_id: &str, count_attempt: bool) {
+        if !self.settings.memory { return; }
+        let Some(edge) = self.graph.edge(edge_id).cloned() else { return };
+        let from = self.graph.node(&edge.from).cloned();
+        let to = edge.to.as_ref().and_then(|id| self.graph.node(id).cloned());
+        let record = AppEdgeMemory {
+            package: self.app_key.clone(),
+            edge_key: edge.edge_key.clone(),
+            from_template: from.as_ref().map(|n| n.template_key.clone()).unwrap_or_default(),
+            from_fingerprint: from.as_ref().map(|n| n.fingerprint.clone()).unwrap_or_default(),
+            label: edge.label.clone(),
+            source: edge.source.clone(),
+            safety: edge.safety.as_str().into(),
+            action_json: edge.action_json.clone(),
+            selector_json: ai_explore::selector_json(&edge.selector),
+            status: edge.status.as_str().into(),
+            result: edge.result.clone(),
+            to_template: to.as_ref().map(|n| n.template_key.clone())
+                .unwrap_or_else(|| edge.known_to_template.clone()),
+            to_fingerprint: to.as_ref().map(|n| n.fingerprint.clone()).unwrap_or_default(),
+            attempts: edge.attempts,
+            successes: 0, noops: 0, crashes: 0,
+            done: edge.status.terminal(),
+            before_frame: if edge.before_frame.is_empty() { String::new() }
+                else { self.dir.join(&edge.before_frame).to_string_lossy().into_owned() },
+            after_frame: if edge.after_frame.is_empty() { String::new() }
+                else { self.dir.join(&edge.after_frame).to_string_lossy().into_owned() },
+        };
+        let run_id = self.dir.to_string_lossy().into_owned();
+        self.memory.record_app_edge(&run_id, &record, count_attempt);
+    }
+    fn log_page_done(&mut self, node_id: &str, controls: &Controls) {
+        if self.graph.page_done(node_id) {
+            let (done, total) = self.graph.page_coverage(node_id);
+            let title = self.graph.node(node_id).map(|n| n.title.clone()).unwrap_or_default();
+            let cov = self.graph.coverage();
+            eprintln!("AI explore memory: page done {node_id} {title:?} buttons {done}/{total} (100%) | pages_done={}/{} ({}%) buttons_done={}/{} ({}%)",
+                cov.pages_done, cov.pages_total_known, cov.pages_percent(),
+                cov.buttons_done, cov.buttons_total_known, cov.buttons_percent());
+            self.event(controls, "memory", &format!("page done {node_id} {title:?} buttons {done}/{total} pages {}/{} buttons {}/{}",
+                cov.pages_done, cov.pages_total_known, cov.buttons_done, cov.buttons_total_known));
+        }
+    }
+    /// Load known pages/buttons from Turso into the graph before exploring.
+    /// Terminal buttons stay terminal (verified+skipped when their page is
+    /// seen again); only new/changed/unexplored buttons enter the frontier.
+    fn preload_memory(&mut self, controls: &Controls) {
+        if !self.settings.memory {
+            eprintln!("AI explore memory: disabled (--no-explore-memory); every button will be checked again");
+            return;
+        }
+        if self.settings.fresh {
+            eprintln!("AI explore memory: fresh mode (--explore-fresh); ignoring loaded memory for this run, DB kept");
+            self.event(controls, "memory", "fresh mode: ignoring loaded memory for this run");
+            return;
+        }
+        if !self.memory.has_db() {
+            eprintln!("AI explore memory: no Turso DB configured (set memory: memory.jsonl in config.yaml); exploring without persistent memory");
+            return;
+        }
+        let load = self.memory.load_explore_memory(&self.app_key);
+        self.graph.memory_screens_loaded = load.screens.len();
+        self.graph.memory_edges_loaded = load.edges.len();
+        if load.screens.is_empty() && load.edges.is_empty() {
+            eprintln!("AI explore memory: loaded 0 known page(s), 0 known button(s) for {:?}; first run, recording everything", self.app_key);
+            self.event(controls, "memory", &format!("memory loaded screens=0 edges=0 for {:?}", self.app_key));
+            return;
+        }
+        let mut template_to_node: HashMap<String, String> = HashMap::new();
+        for screen in &load.screens {
+            let id = self.graph.next_node_id();
+            template_to_node.insert(screen.template_key.clone(), id.clone());
+            self.graph.nodes.push(NodeRecord {
+                id,
+                fingerprint: screen.fingerprint.clone(),
+                template_key: screen.template_key.clone(),
+                title: screen.title.clone(),
+                package: self.graph.package.clone(),
+                activity: screen.activity.clone(),
+                depth: screen.depth,
+                screenshot: screen.screenshot.clone(),
+                tree_empty: screen.tree_empty,
+                tree_text: screen.text_summary.clone(),
+                ocr_text: screen.text_summary.clone(),
+                first_seen_step: 0,
+                visit_count: screen.visit_count.max(1),
+                edges_discovered: true,
+                external: screen.external,
+                loading_timeout: false,
+                labels: screen.labels.clone(),
+                from_memory: true,
+                memory_verified: false,
+            });
+        }
+        for known in &load.edges {
+            let Some(from) = template_to_node.get(&known.from_template).cloned() else { continue };
+            let to = template_to_node.get(&known.to_template).cloned();
+            let mut status = EdgeStatus::parse(&known.status);
+            if self.settings.recheck && matches!(status, EdgeStatus::Explored | EdgeStatus::NoOp | EdgeStatus::DoneFromMemory) {
+                status = EdgeStatus::Unexplored;
+            }
+            self.graph.edges.push(EdgeRecord {
+                id: self.graph.next_edge_id(),
+                from,
+                to,
+                label: known.label.clone(),
+                source: if known.source.is_empty() { "ocr".into() } else { known.source.clone() },
+                action_json: if known.action_json.is_empty() { "{\"tool\":\"wait\",\"ms\":1}".into() } else { known.action_json.clone() },
+                selector: selector_from_json(&known.selector_json),
+                safety: Safety::parse(&known.safety),
+                status,
+                result: known.result.clone(),
+                before_frame: known.before_frame.clone(),
+                after_frame: known.after_frame.clone(),
+                attempts: known.attempts,
+                edge_key: known.edge_key.clone(),
+                from_memory: true,
+                known_result: known.result.clone(),
+                known_to_template: known.to_template.clone(),
+            });
+        }
+        let cov = self.graph.coverage();
+        eprintln!("AI explore memory: loaded {} known page(s), {} known button(s) for {:?} | pages_done={}/{} ({}%) buttons_done={}/{} ({}%) coverage={}% recheck={}",
+            load.screens.len(), load.edges.len(), self.app_key,
+            cov.pages_done, cov.pages_total_known, cov.pages_percent(),
+            cov.buttons_done, cov.buttons_total_known, cov.buttons_percent(),
+            load.coverage_percent(), self.settings.recheck);
+        self.event(controls, "memory", &format!(
+            "memory loaded screens={} edges={} pages_done={}/{} buttons_done={}/{} coverage={}% recheck={}",
+            load.screens.len(), load.edges.len(), cov.pages_done, cov.pages_total_known,
+            cov.buttons_done, cov.buttons_total_known, load.coverage_percent(), self.settings.recheck));
+        self.persist();
     }
     fn capture(&mut self, m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: &Rc<RefCell<String>>, config: &Config) -> Result<ScreenObs, String> {
         self.capture_timeout(m, settle, view_buffer, config, CAPTURE_TIMEOUT_SECS)
@@ -1917,15 +2101,30 @@ impl Explorer {
             }
         }
     }
-    /// Dedupe by masked fingerprint, then template + label similarity.
+    /// Dedupe by fingerprint, template+labels, then vector similarity.
+    /// A memory-known page is recognised, not recreated.
     fn ensure_node(&mut self, obs: &ScreenObs, depth: usize, external: bool, controls: &Controls) -> (String, bool) {
-        if let Some(existing) = obs.match_id(&self.graph) {
+        if let Some((existing, kind, score)) = obs.match_info(&self.graph) {
+            let from_memory = self.graph.node(&existing).is_some_and(|n| n.from_memory);
+            if from_memory {
+                eprintln!("AI explore memory: page recognised {existing} {:?} match={kind} score={score:.2}; checking only new/changed buttons", obs.title);
+                self.event(controls, "memory", &format!("page recognised {existing} {:?} match={kind} score={score:.2}", obs.title));
+            }
+            let screenshot = format!("nodes/{existing}.jpg");
+            self.save_frame(obs, &screenshot);
             if let Some(node) = self.graph.node_mut(&existing) {
                 node.visit_count += 1;
                 if depth < node.depth { node.depth = depth; }
-                if node.labels.is_empty() { node.labels = obs.labels.join("|"); }
+                node.fingerprint = obs.fingerprint.clone();
+                node.title = obs.title.clone();
+                node.activity = obs.foreground.clone();
+                node.screenshot = screenshot;
+                node.tree_text = obs.tree_text.clone();
+                node.ocr_text = obs.ocr_text.clone();
+                if !obs.labels.is_empty() { node.labels = obs.labels.join("|"); }
                 if obs.loading_timed_out { node.loading_timeout = true; node.edges_discovered = true; }
             }
+            self.record_screen_memory(&existing);
             return (existing, false);
         }
         let id = self.graph.next_node_id();
@@ -1949,32 +2148,77 @@ impl Explorer {
             external,
             loading_timeout: obs.loading_timed_out,
             labels: obs.labels.join("|"),
+            from_memory: false,
+            memory_verified: false,
         };
         self.memory.record_explore_node(&self.dir.to_string_lossy(), &node.id, &node.fingerprint, &node.template_key, &node.title, node.depth, &screenshot);
         self.memory.record("screen", &format!("explore {} {} depth={} tree_empty={}", node.id, node.title, node.depth, node.tree_empty));
         self.graph.nodes.push(node);
-        self.event(controls, "node", &format!("{id} {:?} depth={depth} tree_empty={} external={external} foreground={:?}", obs.title, obs.tree_empty, obs.foreground));
+        self.graph.new_discoveries += 1;
+        self.record_screen_memory(&id);
+        self.event(controls, "node", &format!("{id} {:?} depth={depth} tree_empty={} external={external} foreground={:?} new_discovery=true", obs.title, obs.tree_empty, obs.foreground));
         (id, true)
     }
     fn discover(&mut self, node_id: &str, obs: &ScreenObs, controls: &Controls) {
-        if obs.loading || obs.loading_timed_out || self.graph.node(node_id).is_none_or(|n| n.edges_discovered || n.external || n.loading_timeout) { return; }
-        let depth = self.graph.node(node_id).map(|n| n.depth).unwrap_or(0);
+        let Some(node) = self.graph.node(node_id).cloned() else { return };
+        if obs.loading || obs.loading_timed_out || node.external || node.loading_timeout { return; }
+        // Already discovered this run, or memory page already verified.
+        if node.edges_discovered && (!node.from_memory || node.memory_verified) { return; }
+        let depth = node.depth;
+        let template_key = node.template_key.clone();
         let candidates = ai_explore::discover_edges(&obs.tree, obs.ocr.as_ref(), obs.captured.width, obs.captured.height, &self.settings, &obs.title);
         let mut added = 0usize;
-        let template_key = self.graph.node(node_id).map(|n| n.template_key.clone()).unwrap_or_default();
-        let mut scroll_seen = self.graph.scroll_discovered_for_template(&template_key);
+        let mut skipped = 0usize;
+        let mut matched_edge_ids: Vec<String> = Vec::new();
+        let mut scroll_seen = self.graph.edges.iter()
+            .filter(|e| e.from == node_id && e.source == "scroll").count();
         for cand in candidates {
             if cand.source == "scroll" {
                 if scroll_seen >= self.settings.max_scroll_per_template { continue; }
                 scroll_seen += 1;
             }
-            // Same screen rediscovered after resume: do not duplicate edges.
-            let duplicate = self.graph.edges.iter().any(|e| {
-                e.from == node_id
-                    && ai_ocr::normalize_text(&e.label) == ai_ocr::normalize_text(&cand.label)
-                    && e.selector.bounds.overlaps(&cand.selector.bounds)
-            });
-            if duplicate { continue; }
+            let key = ai_explore::edge_key(&template_key, &cand.label, &cand.source, &cand.selector);
+            // Known button? Match by stable edge_key, else label+overlap
+            // (selector identity may have been recorded before edge_keys).
+            let existing_id = self.graph.edges.iter()
+                .filter(|e| e.from == node_id)
+                .find(|e| (!e.edge_key.is_empty() && e.edge_key == key)
+                    || (ai_ocr::normalize_text(&e.label) == ai_ocr::normalize_text(&cand.label)
+                        && e.selector.bounds.overlaps(&cand.selector.bounds)))
+                .map(|e| e.id.clone());
+            if let Some(existing_id) = existing_id {
+                matched_edge_ids.push(existing_id.clone());
+                let known = self.graph.edge(&existing_id).cloned().unwrap();
+                if let Some(e) = self.graph.edge_mut(&existing_id) {
+                    e.edge_key = key;
+                    e.action_json = cand.action_json.clone();
+                    e.selector = cand.selector.clone();
+                    e.safety = cand.safety;
+                }
+                if known.from_memory && known.status.terminal() && !self.settings.recheck {
+                    // This button was clicked before and this is what
+                    // happened: skip it, do not repeat the operation.
+                    if let Some(e) = self.graph.edge_mut(&existing_id) {
+                        if matches!(known.status, EdgeStatus::Explored | EdgeStatus::NoOp) {
+                            e.status = EdgeStatus::DoneFromMemory;
+                        }
+                        if e.result.is_empty() { e.result = known.known_result.clone(); }
+                    }
+                    self.graph.skipped_from_memory += 1;
+                    skipped += 1;
+                    eprintln!("AI explore memory: button {:?} on {node_id} already done ({}) -> {}; skipped_from_memory={}",
+                        known.label, known.status.as_str(),
+                        if known.known_result.is_empty() { &known.result } else { &known.known_result },
+                        self.graph.skipped_from_memory);
+                    self.event(controls, "memory", &format!("button {:?} on {node_id} done_from_memory outcome={:?} skipped",
+                        known.label, known.known_result));
+                    self.record_edge_memory(&existing_id, false);
+                } else if known.from_memory && known.status.terminal() && self.settings.recheck {
+                    eprintln!("AI explore memory: button {:?} on {node_id} known outcome {:?}; recheck mode will click it again",
+                        known.label, known.known_result);
+                }
+                continue;
+            }
             let (status, result) = if depth >= self.settings.max_depth {
                 (EdgeStatus::Blocked, format!("blocked: max_depth {} reached", self.settings.max_depth))
             } else if cand.safety == Safety::NeedsInput {
@@ -1998,17 +2242,49 @@ impl Explorer {
                 before_frame: String::new(),
                 after_frame: String::new(),
                 attempts: 0,
+                edge_key: key,
+                from_memory: false,
+                known_result: String::new(),
+                known_to_template: String::new(),
             };
             self.memory.record_explore_edge(&self.dir.to_string_lossy(), &edge.id, &edge.from, "", &edge.label, &edge.source, edge.safety.as_str(), edge.status.as_str(), &edge.result, &edge.action_json);
             if status != EdgeStatus::Unexplored {
                 eprintln!("AI explore edge {} {:?} {} ({})", edge.id, edge.label, edge.status.as_str(), edge.result);
             }
+            let edge_id = edge.id.clone();
             self.graph.edges.push(edge);
+            self.graph.new_discoveries += 1;
+            self.record_edge_memory(&edge_id, false);
             added += 1;
         }
-        if let Some(node) = self.graph.node_mut(node_id) { node.edges_discovered = true; }
+        // Changed page: known unexplored buttons that are no longer on
+        // screen are stale; never navigate to a button that is gone.
+        if node.from_memory {
+            let stale: Vec<String> = self.graph.edges.iter()
+                .filter(|e| e.from == node_id && e.from_memory
+                    && e.status == EdgeStatus::Unexplored
+                    && !matched_edge_ids.contains(&e.id))
+                .map(|e| e.id.clone()).collect();
+            for edge_id in stale {
+                let label = self.graph.edge(&edge_id).map(|e| e.label.clone()).unwrap_or_default();
+                if let Some(e) = self.graph.edge_mut(&edge_id) {
+                    e.status = EdgeStatus::Blocked;
+                    e.result = "blocked: stale_not_present, page changed since memory".into();
+                }
+                eprintln!("AI explore memory: button {label:?} on {node_id} no longer present (page changed); marked stale");
+                self.record_edge_memory(&edge_id, false);
+            }
+        }
+        if let Some(node) = self.graph.node_mut(node_id) {
+            node.edges_discovered = true;
+            node.memory_verified = true;
+        }
+        self.record_screen_memory(node_id);
         let title = self.graph.node(node_id).map(|n| n.title.clone()).unwrap_or_default();
-        self.event(controls, "edges", &format!("{node_id} {title:?} discovered {added} edge(s)"));
+        let (done_buttons, total_buttons) = self.graph.page_coverage(node_id);
+        self.event(controls, "edges", &format!(
+            "{node_id} {title:?} discovered {added} new edge(s) skipped_from_memory={skipped} page_buttons_done={done_buttons}/{total_buttons}"));
+        self.log_page_done(node_id, controls);
         self.persist();
     }
     fn refresh_selector(&mut self, edge_id: &str, obs: &ScreenObs) {
@@ -2295,8 +2571,23 @@ impl Explorer {
                 edge.action_json,
             ));
         }
+        // Cycle guard: same page template + button + destination outcome
+        // seen again means we are going in circles; suppress repeats.
+        let from_template = source.as_ref().map(|n| n.template_key.clone()).unwrap_or_default();
+        let outcome_key = format!("{}|{}|{}", from_template, edge.edge_key, dest_template);
+        if !self.graph.outcome_keys.insert(outcome_key) {
+            eprintln!("AI explore memory: cycle detected {:?} on {} -> {} already recorded; suppressing similar edges", edge.label, edge.from, dest_template);
+            self.event(controls, "memory", &format!("cycle detected {:?} {} -> {}; suppressing repeats", edge.label, edge.from, dest_template));
+            self.graph.suppress_similar_noop(&edge_id);
+        }
         self.memory.record_explore_edge(&self.dir.to_string_lossy(), &edge_id, &edge.from, to_node.as_deref().unwrap_or(""), &edge.label, &edge.source, edge.safety.as_str(), status.as_str(), &result, &edge.action_json);
+        self.record_edge_memory(&edge_id, true);
+        self.record_screen_memory(&edge.from);
+        if let Some(to) = &to_node { self.record_screen_memory(to); }
+        eprintln!("AI explore memory: button {:?} on {} clicked -> {} ({}) recorded in Turso",
+            edge.label, edge.from, to_node.as_deref().unwrap_or("-"), result);
         self.memory.record("transition", &format!("explore {} {:?} {} -> {} ({})", edge.from, edge.label, status.as_str(), to_node.as_deref().unwrap_or("-"), result));
+        self.log_page_done(&edge.from, controls);
         self.event(controls, "edge", &format!("{edge_id} {:?} {} -> {} ({result})", edge.label, edge.from, to_node.as_deref().unwrap_or("-")));
         self.persist();
     }
@@ -2338,8 +2629,11 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
             (graph, dir)
         }
     };
+    let app_key = if package.is_empty() { ai_explore::slug(label) } else { package.clone() };
+    let resumed_graph = !graph.nodes.is_empty();
     let mut ex = Explorer {
         graph,
+        app_key,
         dir: dir.clone(),
         settings: settings.clone(),
         memory: Memory::load(config.memory.clone()),
@@ -2349,20 +2643,23 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
     std::env::set_var("TINYDROID_EXPLORE_STATE", dir.join("state.txt"));
     ex.persist();
     ex.event(&controls, "start", &format!(
-        "exploring {:?} package={:?} max_depth={} max_nodes={} max_actions={} timeout={}s loading_timeout={}s no_new_node_limit={} max_scroll_per_template={} representative_rows={} safe_mode={} output={}",
+        "exploring {:?} package={:?} max_depth={} max_nodes={} max_actions={} timeout={}s loading_timeout={}s no_new_node_limit={} max_scroll_per_template={} representative_rows={} memory={} fresh={} recheck={} safe_mode={} output={}",
         label, ex.graph.package, settings.max_depth, settings.max_nodes,
         settings.max_actions, settings.timeout_secs, settings.loading_timeout_secs,
         settings.no_new_node_limit, settings.max_scroll_per_template,
-        settings.representative_rows, settings.safe_mode, dir.display()));
+        settings.representative_rows, settings.memory, settings.fresh, settings.recheck, settings.safe_mode, dir.display()));
     ex.persist();
 
+    if !resumed_graph {
+        ex.preload_memory(&controls);
+    }
     // Discard a poisoned old graph whose root is the launcher while a
     // target package is specified: re-root in the app, keep the run folder.
     if !package.is_empty() {
         if let Some(root) = ex.graph.nodes.first().cloned() {
             let root_launcher = ai_explore::launcher_like(&format!("{} {}", root.tree_text, root.ocr_text), &root.activity)
                 || root.package == "id.tinydroid.home";
-            if root_launcher {
+            if root_launcher && !root.from_memory {
                 eprintln!("AI explore: discarding launcher-rooted graph (root {:?}) and re-rooting in {package}", root.title);
                 ex.event(&controls, "launch", &format!("discarding launcher root {:?}; re-rooting in {package}", root.title));
                 ex.graph.nodes.clear();
@@ -2380,7 +2677,7 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
         if ex.graph.package.is_empty() { ex.graph.package = package.clone(); }
     }
     let mut obs: Option<ScreenObs> = None;
-    if ex.graph.nodes.is_empty() || ex.graph.root_pending {
+    if ex.graph.current_node.is_empty() || ex.graph.root_pending {
         let root = if !package.is_empty() {
             ex.graph.root_pending = true;
             ex.graph.pending_edge = "__launch__".into();
@@ -2495,7 +2792,7 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
         // Discover edges on the current screen before choosing the next one
         // (DFS: the newest screen's buttons go first).
         let current_id = ex.graph.current_node.clone();
-        if !current_id.is_empty() && ex.graph.node(&current_id).is_some_and(|n| !n.edges_discovered && !n.external) {
+        if !current_id.is_empty() && ex.graph.node(&current_id).is_some_and(|n| (!n.edges_discovered || (n.from_memory && !n.memory_verified)) && !n.external) {
             let captured = match obs.take() {
                 Some(o) if o.match_id(&ex.graph).as_deref() == Some(current_id.as_str()) => o,
                 _ => ex.capture(m, settle, &view_buffer, config)?,
@@ -2511,7 +2808,8 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
             ex.discover(&current_id, &current, &controls);
             obs = Some(current);
         }
-        if ex.graph.next_edge(&settings).is_some() && ex.graph.nodes.len() >= settings.max_nodes {
+        if ex.graph.next_edge(&settings).is_some()
+            && ex.graph.nodes.iter().filter(|n| !n.from_memory).count() >= settings.max_nodes {
             ex.graph.stop_reason = StopReason::MaxNodes.as_str().into();
             ex.event(&controls, "cap", &format!("stop_reason=max_nodes max_nodes {} reached", settings.max_nodes));
             break;
@@ -2558,6 +2856,12 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
             e.attempts += 1;
             e.before_frame = before_rel;
         }
+        if edge.from_memory && !edge.known_result.is_empty() {
+            eprintln!("AI explore memory: button {:?} known outcome {:?} (recheck={}); clicking only because it is new/changed/recheck", edge.label, edge.known_result, settings.recheck);
+        }
+        if let Some(node) = ex.graph.node(&edge.from) {
+            ex.graph.traversed_keys.insert(format!("{}|{}", node.template_key, edge.edge_key));
+        }
         ex.graph.pending_edge = edge_id.clone();
         ex.graph.actions += 1;
         ex.event(&controls, "traverse", &format!(
@@ -2593,6 +2897,17 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
     let summary = ex.graph.summary.clone();
     ex.event(&controls, "done", &summary);
     ex.persist();
+    if settings.memory {
+        ex.memory.record_app_run(&dir.to_string_lossy(), &ex.app_key.clone(), label,
+            ex.graph.started_ms, true, &ex.graph.stop_reason.clone(), &summary,
+            cov.nodes, cov.templates, cov.edges, cov.explored, cov.blocked, cov.needs_input,
+            cov.skipped_from_memory, cov.new_discoveries, cov.pages_done, cov.pages_total_known,
+            cov.buttons_done, cov.buttons_total_known);
+        eprintln!("AI explore memory: coverage pages_done={}/{} ({}%) buttons_done={}/{} ({}%) skipped_from_memory={} new_discoveries={} stop_reason={}",
+            cov.pages_done, cov.pages_total_known, cov.pages_percent(),
+            cov.buttons_done, cov.buttons_total_known, cov.buttons_percent(),
+            cov.skipped_from_memory, cov.new_discoveries, ex.graph.stop_reason);
+    }
     ex.memory.record("run", &format!("explore {summary}"));
     push_event(&controls, "graph", &ex.memory.graph_summary());
     push_event(&controls, "report", &summary);

@@ -90,6 +90,22 @@ the graph on the launcher; clock/date/RAM/cache text is masked out of screen
 identity, and recovery is bounded. The serve panel shows live
 node/edge/coverage lines.
 
+Exploration has persistent memory in the Turso/libSQL database named by
+`memory:` in `config.yaml` (`explore.memory: true` by default). Every page
+(template, fingerprint, title, labels, vector embedding, screenshot, done
+state) and every button (stable edge key, selector, action, status, and
+what happened when it was clicked: destination page, result, frames) is
+stored in `app_screens` / `app_edges`, with per-run coverage in `app_runs`.
+The next run loads that memory first: known pages are recognised by
+fingerprint, template, or vector similarity; done buttons are skipped with
+their known outcome logged (`done_from_memory`); only new, changed, or
+unexplored buttons are clicked, so exploration does not loop repeating the
+same operations. Logs and the report show pages done %, buttons done %,
+skipped-from-memory and new-discovery counts. `--explore-fresh` ignores
+loaded memory for one run without deleting the database;
+`--explore-recheck` re-clicks known explored/no-op buttons;
+`--no-explore-memory` disables persistent explore memory.
+
 ## How it fits into 50 MB
 
 Emulators run a whole phone: a kernel, its drivers, some hundred processes. Tinydroid leaves the phone away and keeps what apps see of it.
