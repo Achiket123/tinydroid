@@ -212,7 +212,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --ai-screenshot-dir DIR directory for saved step screenshots (default ai-screenshots)
   --ai-package PKG launch and keep this package in front
   --ai-report FILE write a JSON pass/fail report
-  --ai-memory FILE graph/vector memory JSONL for planner context
+  --ai-memory FILE Turso/libSQL graph/vector memory DB (memory.jsonl migrates to memory.db; proven paths replay without LLM)
   --app FILE       install an APK for this run (repeatable); APKs in storage/data/app stay.
                    An archive (.xapk .apks .apkm .zip) is installed for good, a folder with base.apk and its parts is used where it is
   --net            let apps use the network of this computer

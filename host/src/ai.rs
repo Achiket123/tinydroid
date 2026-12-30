@@ -665,6 +665,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     // Target 3: goal -> task, graph/vector memory, agent report.
     let mut memory = Memory::load(config.memory.clone());
     let planner = memory.planner_context(goal);
+    push_event(&controls, "graph", &memory.graph_summary());
     let tasks = Task::from_goal(goal);
     let mut task_idx = resumed.as_ref().map(|st| st.task_idx.min(tasks.len().saturating_sub(1))).unwrap_or(0);
     if resumed.is_none() {
@@ -730,6 +731,12 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 history.push(ai_http::Message::text("user", screen));
             }
         }
+        // Proven path: same goal/task/screen passed before -> replay, no LLM call.
+        let proven = memory.proven_action(goal, &tasks[task_idx].title, &hash_text(&format!("{tree}|{shot_hash}")));
+        let response = if let Some(action_json) = proven {
+            push_event(&controls, "thinking", &format!("proven path from Turso/libSQL memory for task {}/{} on known screen; skipping LLM", task_idx + 1, tasks.len()));
+            ai_http::ChatReply { content: action_json, reasoning: String::new(), finish_reason: "proven".into() }
+        } else {
         if let Some(last) = last_llm {
             let wait = pace_delay(last.elapsed(), min_llm_interval());
             if !wait.is_zero() {
@@ -750,6 +757,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         let wait_started = Instant::now();
         let mut last_wait_log = 0u64;
         let response = loop { if wait_started.elapsed().as_secs() >= last_wait_log + 10 { last_wait_log = wait_started.elapsed().as_secs(); set_status(&controls, &format!("step {step} waiting for LLM {}s (model {})", last_wait_log, config.model)); } if start.elapsed() >= timeout { let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (see AI LLM logs above)", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx].title); write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); return Err(summary); } if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); } while controls.pause.load(Ordering::Relaxed) { settle(m, 100, false); } if let Ok(response) = rx.try_recv() { break response.map_err(|e| format!("AI step {step}: {e}"))?; } settle(m, 50, false); };
+        response };
         if !response.reasoning.trim().is_empty() { push_event(&controls, "thinking", &response.reasoning); }
         let response_text = response.content.clone();
         let action = match parse_action(&response_text).and_then(|a| resolve_element(a, &targets)) {
@@ -774,7 +782,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         // Include the screenshot: Flutter trees are empty, so tree-only
         // hashing made every repeated tap look like a loop on one screen.
         let screen_hash = hash_text(&format!("{tree}|{shot_hash}"));
-        agent_report.steps.push(StepRecord { step, screen_hash: screen_hash.clone(), tree_empty: tree.is_empty(), action: format!("{:?}", action) });
+        agent_report.steps.push(StepRecord { step, task: tasks[task_idx].title.clone(), screen_hash: screen_hash.clone(), tree_empty: tree.is_empty(), action: replay_line(&action) });
         memory.record("screen", &format!("{screen_hash} tree_empty={} goal={goal}", tree.is_empty()));
         memory.record("action", &format!("{screen_hash} -> {:?}", action));
         memory.record("transition", &format!("{screen_hash} -{:?}-> next", action));
@@ -901,6 +909,9 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             agent_report.passed = Assertion::Done.check("", true);
             agent_report.summary = summary.clone();
             memory.record("run", &format!("goal={goal} passed={} {summary}", agent_report.passed));
+            memory.record_proven(goal, &agent_report.steps);
+            push_event(&controls, "report", &format!("PASS {} step(s) {} assertion(s): {summary}", agent_report.steps.len(), agent_report.assertions.len()));
+            push_event(&controls, "graph", &memory.graph_summary());
             if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
             write_report(config, true, &summary, executed, start.elapsed().as_millis() as u64, Vec::new());
             let _ = std::fs::remove_file(&state_path);
@@ -912,6 +923,8 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     agent_report.summary = summary.clone();
     agent_report.assertions.push((format!("task {}/{} {}: {}", task_idx + 1, tasks.len(), tasks[task_idx].title, tasks[task_idx].assertion.describe()), false));
     memory.record("run", &format!("goal={goal} passed=false {summary}"));
+    push_event(&controls, "report", &format!("FAIL {summary}"));
+    push_event(&controls, "graph", &memory.graph_summary());
     memory.record("bug", &format!("goal={goal} {summary}"));
     if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
     write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);

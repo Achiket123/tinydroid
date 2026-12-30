@@ -226,12 +226,12 @@ unsafe extern "C" fn f_unmap(f: *mut File, delete: c_int) -> c_int {
 }
 static IO: Io = Io { ver: 2, map: f_map, hold: f_hold, barrier: f_barrier, unmap: f_unmap, close: f_close, read: f_read, write: f_write, truncate: f_truncate, sync: f_sync, size: f_size, lock: f_lock, unlock: f_unlock, reserved: f_reserved, control: f_control, sector: f_sector, caps: f_caps };
 #[no_mangle]
-pub extern "C" fn sqlite3_os_init() -> c_int {
+pub extern "C" fn guest_sqlite3_os_init() -> c_int {
     let v = Box::leak(Box::new(Vfs { ver: 1, os_file: std::mem::size_of::<File>() as c_int, max_path: 1024, next: std::ptr::null_mut(), name: c"guest".as_ptr(), data: std::ptr::null_mut(), open: x_open, delete: x_delete, access: x_access, full: x_full, dl: [0; 4], random: x_random, sleep: x_sleep, time: x_time, last: 0 }));
     unsafe { sqlite3_vfs_register(v, 1) }
 }
 #[no_mangle]
-pub extern "C" fn sqlite3_os_end() -> c_int { 0 }
+pub extern "C" fn guest_sqlite3_os_end() -> c_int { 0 }
 /// The slice of a C library that SQLite needs when there is none.
 #[cfg(target_arch = "wasm32")]
 mod c {

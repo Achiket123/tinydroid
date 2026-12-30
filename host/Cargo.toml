@@ -12,6 +12,9 @@ lazy = ["tinydroid-core/lazy"]
 [dependencies]
 tinydroid-core = { path = "../core", default-features = false }
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# Turso/libSQL embedded local DB for AI graph+vector memory (no server, no sync by default)
+libsql = { version = "0.9", default-features = false, features = ["core"] }
+tokio = { version = "1", default-features = false, features = ["rt"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

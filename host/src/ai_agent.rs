@@ -1,9 +1,12 @@
-//! Target 3: goal/task/assert/report + graph & vector memory (MVP, no external DB).
-//! Graph is append-only JSONL nodes/edges (schema mirrors planned SQLite tables:
-//! runs, tasks, screens, actions, transitions, bugs). Vector index is a hashing
-//! embedding stub with cosine search, replaceable by a real embedding model.
-use std::fs::OpenOptions;
-use std::io::Write;
+//! Target 3: goal/task/assert/report + graph & vector memory.
+//! Storage is Turso/libSQL embedded local DB (SQLite file format, no server):
+//! graph_nodes/graph_edges for Screen/Element/Action/Task/Run/Bug, a
+//! F32_BLOB(128) vector column with libsql_vector_idx cosine index, and
+//! proven_paths for replaying a passed run's action on a known screen
+//! without an LLM call. Legacy --ai-memory *.jsonl is migrated into the
+//! sibling *.db once (JSONL kept as backup). Embeddings are local hashing
+//! (words+bigrams+char trigrams): a real embedding endpoint would add a
+//! network call per step, so it stays optional/future.
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Assertion { ScreenContains(String), Done, NoCrash }
@@ -77,12 +80,12 @@ impl Task {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct StepRecord { pub step: usize, pub screen_hash: String, pub tree_empty: bool, pub action: String }
+pub struct StepRecord { pub step: usize, pub task: String, pub screen_hash: String, pub tree_empty: bool, pub action: String }
 #[derive(Clone, Debug)]
 pub struct Report { pub goal: String, pub tasks: Vec<String>, pub passed: bool, pub summary: String, pub steps: Vec<StepRecord>, pub assertions: Vec<(String, bool)> }
 impl Report {
     pub fn to_json(&self) -> String {
-        let steps = self.steps.iter().map(|s| format!("{{\"step\":{},\"screen\":{},\"tree_empty\":{},\"action\":{}}}", s.step, crate::ai_http::json_string(&s.screen_hash), s.tree_empty, crate::ai_http::json_string(&s.action))).collect::<Vec<_>>().join(",");
+        let steps = self.steps.iter().map(|s| format!("{{\"step\":{},\"task\":{},\"screen\":{},\"tree_empty\":{},\"action\":{}}}", s.step, crate::ai_http::json_string(&s.task), crate::ai_http::json_string(&s.screen_hash), s.tree_empty, crate::ai_http::json_string(&s.action))).collect::<Vec<_>>().join(",");
         let asserts = self.assertions.iter().map(|(a, ok)| format!("{{\"assertion\":{},\"passed\":{}}}", crate::ai_http::json_string(a), ok)).collect::<Vec<_>>().join(",");
         let tasks = self.tasks.iter().map(|t| crate::ai_http::json_string(t)).collect::<Vec<_>>().join(",");
         format!("{{\"goal\":{},\"tasks\":[{}],\"passed\":{},\"summary\":{},\"steps\":[{}],\"assertions\":[{}]}}", crate::ai_http::json_string(&self.goal), tasks, self.passed, crate::ai_http::json_string(&self.summary), steps, asserts)
@@ -96,47 +99,224 @@ pub fn hash_text(s: &str) -> String { // FNV-1a, stable screen identity
     format!("{h:016x}")
 }
 
-/// Hashing embedding stub: 64-dim bag-of-words. Swap for model embeddings later.
+pub const EMBED_DIM: usize = 128;
+/// Local hashing embedding: words + word bigrams + char trigrams, L2-normalised.
+/// Stored in libSQL as F32_BLOB(128) and searched with vector_top_k cosine.
 pub fn embed(text: &str) -> Vec<f32> {
-    let mut v = vec![0f32; 64];
-    for word in text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
-        let h = u64::from_str_radix(&hash_text(word), 16).unwrap_or(0);
-        v[(h % 64) as usize] += 1.0;
+    let mut v = vec![0f32; EMBED_DIM];
+    let words: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.to_string()).collect();
+    let mut add = |tok: &str, w: f32, v: &mut Vec<f32>| {
+        let h = u64::from_str_radix(&hash_text(tok), 16).unwrap_or(0);
+        v[(h % EMBED_DIM as u64) as usize] += w;
+    };
+    for (i, word) in words.iter().enumerate() {
+        add(word, 1.0, &mut v);
+        if i + 1 < words.len() { add(&format!("{} {}", word, words[i + 1]), 0.7, &mut v); }
+        let chars: Vec<char> = word.chars().collect();
+        for tri in chars.windows(3) { add(&tri.iter().collect::<String>(), 0.3, &mut v); }
     }
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if n > 0. { for x in &mut v { *x /= n; } }
     v
 }
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn vector_json(v: &[f32]) -> String { format!("[{}]", v.iter().map(|x| format!("{x:.6}")).collect::<Vec<_>>().join(",")) }
+/// --ai-memory memory.jsonl -> memory.db (Turso/libSQL file); *.db used as-is.
+pub fn db_path_for(path: &str) -> String {
+    for ext in [".jsonl", ".json"] { if let Some(stem) = path.strip_suffix(ext) { return format!("{stem}.db"); } }
+    if path.ends_with(".db") { path.into() } else { format!("{path}.db") }
+}
 
 #[derive(Clone, Debug)]
 pub struct MemoryEntry { pub kind: String, pub text: String, pub vector: Vec<f32> }
 
-pub struct Memory { pub path: Option<String>, pub entries: Vec<MemoryEntry> }
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS graph_nodes(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL, hash TEXT NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE TABLE IF NOT EXISTS graph_edges(id INTEGER PRIMARY KEY, src INTEGER NOT NULL, dst INTEGER NOT NULL, relation TEXT NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE TABLE IF NOT EXISTS memory_entries(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL, hash TEXT NOT NULL, embedding F32_BLOB(128), created INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE INDEX IF NOT EXISTS memory_entries_vec ON memory_entries(libsql_vector_idx(embedding, 'metric=cosine'));
+CREATE TABLE IF NOT EXISTS proven_paths(id INTEGER PRIMARY KEY, goal_hash TEXT NOT NULL, task TEXT NOT NULL, screen_hash TEXT NOT NULL, action_json TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT (unixepoch()), UNIQUE(goal_hash, task, screen_hash, action_json));
+CREATE INDEX IF NOT EXISTS proven_lookup ON proven_paths(goal_hash, task, screen_hash);
+";
+
+pub struct Memory {
+    pub path: Option<String>,
+    pub db_path: Option<String>,
+    pub entries: Vec<MemoryEntry>,
+    conn: Option<libsql::Connection>,
+    rt: Option<tokio::runtime::Runtime>,
+}
 impl Memory {
     pub fn load(path: Option<String>) -> Self {
-        let mut entries = Vec::new();
-        if let Some(p) = &path {
-            if let Ok(text) = std::fs::read_to_string(p) {
-                for line in text.lines() {
-                    if let (Some(kind), Some(t)) = (crate::ai_http::json_field(line, "kind"), crate::ai_http::json_field(line, "text")) {
-                        entries.push(MemoryEntry { vector: embed(&t), kind, text: t });
-                    }
+        let mut m = Memory { path: path.clone(), db_path: None, entries: Vec::new(), conn: None, rt: None };
+        let Some(p) = path else { return m };
+        let db = db_path_for(&p);
+        m.db_path = Some(db.clone());
+        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => { eprintln!("AI memory: cannot start DB runtime ({e}); in-memory only"); m.load_jsonl(&p); return m; }
+        };
+        let opened = rt.block_on(async {
+            let database = libsql::Builder::new_local(&db).build().await.map_err(|e| e.to_string())?;
+            let conn = database.connect().map_err(|e| e.to_string())?;
+            conn.execute_batch(SCHEMA).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(conn)
+        });
+        match opened {
+            Ok(conn) => {
+                m.rt = Some(rt); m.conn = Some(conn);
+                m.migrate_jsonl(&p);
+                m.reload_entries();
+                eprintln!("AI memory: Turso/libSQL {} ({} entries)", db, m.entries.len());
+            }
+            Err(e) => { eprintln!("AI memory: cannot open libSQL {db} ({e}); falling back to JSONL/in-memory"); m.load_jsonl(&p); }
+        }
+        m
+    }
+    fn load_jsonl(&mut self, p: &str) {
+        if let Ok(text) = std::fs::read_to_string(p) {
+            for line in text.lines() {
+                if let (Some(kind), Some(t)) = (crate::ai_http::json_field(line, "kind"), crate::ai_http::json_field(line, "text")) {
+                    self.entries.push(MemoryEntry { vector: embed(&t), kind, text: t });
                 }
             }
         }
-        Memory { path, entries }
     }
-    /// Graph node/edge append + vector entry. kind: run|task|screen|action|transition|bug|goal
+    fn migrate_jsonl(&mut self, p: &str) {
+        if p.ends_with(".db") || !std::path::Path::new(p).exists() { return; }
+        let done = self.query_text("SELECT v FROM meta WHERE k='jsonl_migrated'").is_some();
+        if done { return; }
+        let mut legacy = Memory { path: None, db_path: None, entries: Vec::new(), conn: None, rt: None };
+        legacy.load_jsonl(p);
+        let n = legacy.entries.len();
+        for e in &legacy.entries { self.insert_entry(&e.kind, &e.text); }
+        self.exec("INSERT OR REPLACE INTO meta(k,v) VALUES('jsonl_migrated', ?1)", libsql::params![p.to_string()]);
+        if n > 0 { eprintln!("AI memory: migrated {n} JSONL entries from {p} into libSQL (JSONL kept as backup)"); }
+    }
+    fn exec(&self, sql: &str, params: impl libsql::params::IntoParams) {
+        if let (Some(rt), Some(conn)) = (&self.rt, &self.conn) {
+            if let Err(e) = rt.block_on(conn.execute(sql, params)) { eprintln!("AI memory: DB write failed: {e}"); }
+        }
+    }
+    fn query_text(&self, sql: &str) -> Option<String> {
+        let (rt, conn) = (self.rt.as_ref()?, self.conn.as_ref()?);
+        rt.block_on(async {
+            let mut rows = conn.query(sql, ()).await.ok()?;
+            rows.next().await.ok()??.get::<String>(0).ok()
+        })
+    }
+    fn reload_entries(&mut self) {
+        let (Some(rt), Some(conn)) = (&self.rt, &self.conn) else { return };
+        let rows: Vec<(String, String)> = rt.block_on(async {
+            let mut out = Vec::new();
+            if let Ok(mut rows) = conn.query("SELECT kind, text FROM memory_entries ORDER BY id DESC LIMIT 500", ()).await {
+                while let Ok(Some(row)) = rows.next().await {
+                    if let (Ok(k), Ok(t)) = (row.get::<String>(0), row.get::<String>(1)) { out.push((k, t)); }
+                }
+            }
+            out
+        });
+        self.entries = rows.into_iter().rev().map(|(kind, text)| MemoryEntry { vector: embed(&text), kind, text }).collect();
+    }
+    fn insert_entry(&self, kind: &str, text: &str) {
+        self.exec(
+            "INSERT INTO memory_entries(kind,text,hash,embedding) VALUES(?1,?2,?3,vector(?4))",
+            libsql::params![kind.to_string(), text.to_string(), hash_text(text), vector_json(&embed(text))],
+        );
+        // Graph node for every entry; transitions also get an edge below.
+        self.exec("INSERT INTO graph_nodes(kind,label,hash) VALUES(?1,?2,?3)",
+            libsql::params![kind.to_string(), text.chars().take(200).collect::<String>(), hash_text(text)]);
+    }
+    /// Graph node/edge + vector entry. kind: run|task|screen|action|transition|bug|goal
     pub fn record(&mut self, kind: &str, text: &str) {
         self.entries.push(MemoryEntry { kind: kind.into(), text: text.into(), vector: embed(text) });
-        if let Some(p) = &self.path {
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+        if self.conn.is_some() {
+            self.insert_entry(kind, text);
+            if kind == "transition" {
+                // screen -action-> next : edge between the two newest nodes
+                self.exec("INSERT INTO graph_edges(src,dst,relation) SELECT a.id,b.id,'transition' FROM (SELECT id FROM graph_nodes ORDER BY id DESC LIMIT 1 OFFSET 1) a, (SELECT id FROM graph_nodes ORDER BY id DESC LIMIT 1) b", ());
+            }
+        } else if let Some(p) = &self.path {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
                 let _ = writeln!(f, "{{\"kind\":{},\"text\":{},\"hash\":{}}}", crate::ai_http::json_string(kind), crate::ai_http::json_string(text), crate::ai_http::json_string(&hash_text(text)));
             }
         }
     }
+    /// Store every step of a passed run as a proven path for LLM-free reuse.
+    pub fn record_proven(&mut self, goal: &str, steps: &[StepRecord]) {
+        for s in steps {
+            if !s.action.starts_with('{') { continue; }
+            self.exec("INSERT OR IGNORE INTO proven_paths(goal_hash,task,screen_hash,action_json) VALUES(?1,?2,?3,?4)",
+                libsql::params![hash_text(goal), s.task.clone(), s.screen_hash.clone(), s.action.clone()]);
+        }
+        if self.conn.is_some() && !steps.is_empty() {
+            eprintln!("AI memory: stored {} proven step(s) for this goal", steps.len());
+        }
+    }
+    /// Known screen + same goal/task from a passed run: replay its action, no LLM.
+    pub fn proven_action(&mut self, goal: &str, task: &str, screen_hash: &str) -> Option<String> {
+        let (rt, conn) = (self.rt.as_ref()?, self.conn.as_ref()?);
+        let found: Option<(i64, String)> = rt.block_on(async {
+            let mut rows = conn.query(
+                "SELECT id, action_json FROM proven_paths WHERE goal_hash=?1 AND task=?2 AND screen_hash=?3 ORDER BY hits DESC LIMIT 1",
+                libsql::params![hash_text(goal), task.to_string(), screen_hash.to_string()],
+            ).await.ok()?;
+            let row = rows.next().await.ok()??;
+            Some((row.get::<i64>(0).ok()?, row.get::<String>(1).ok()?))
+        });
+        let (id, action) = found?;
+        self.exec("UPDATE proven_paths SET hits=hits+1 WHERE id=?1", libsql::params![id]);
+        Some(action)
+    }
+    pub fn graph_summary(&self) -> String {
+        if self.conn.is_none() { return format!("memory: {} entries (in-memory/JSONL)", self.entries.len()); }
+        let count = |sql: &str| self.query_text(sql).unwrap_or_else(|| "0".into());
+        format!("Turso/libSQL {} | nodes {} edges {} entries {} proven {}",
+            self.db_path.as_deref().unwrap_or("?"),
+            count("SELECT CAST(COUNT(*) AS TEXT) FROM graph_nodes"),
+            count("SELECT CAST(COUNT(*) AS TEXT) FROM graph_edges"),
+            count("SELECT CAST(COUNT(*) AS TEXT) FROM memory_entries"),
+            count("SELECT CAST(COUNT(*) AS TEXT) FROM proven_paths"))
+    }
     pub fn similar(&self, query: &str, limit: usize) -> Vec<(f32, &MemoryEntry)> {
+        // Prefer libSQL vector_top_k cosine search; fall back to in-memory scan.
+        if let (Some(rt), Some(conn)) = (&self.rt, &self.conn) {
+            let q = vector_json(&embed(query));
+            let ids: Vec<i64> = rt.block_on(async {
+                let mut out = Vec::new();
+                if let Ok(mut rows) = conn.query("SELECT id FROM vector_top_k('memory_entries_vec', vector(?1), ?2)", libsql::params![q, limit as i64]).await {
+                    while let Ok(Some(row)) = rows.next().await { if let Ok(id) = row.get::<i64>(0) { out.push(id); } }
+                }
+                out
+            });
+            if !ids.is_empty() {
+                // entries are the newest 500 in id order; map by position from the end is
+                // unreliable after reload caps, so score in memory but only among DB hits'
+                // texts fetched directly.
+                let texts: Vec<(String, String)> = rt.block_on(async {
+                    let mut out = Vec::new();
+                    for id in &ids {
+                        if let Ok(mut rows) = conn.query("SELECT kind,text FROM memory_entries WHERE id=?1", libsql::params![*id]).await {
+                            if let Ok(Some(row)) = rows.next().await {
+                                if let (Ok(k), Ok(t)) = (row.get::<String>(0), row.get::<String>(1)) { out.push((k, t)); }
+                            }
+                        }
+                    }
+                    out
+                });
+                let qv = embed(query);
+                let mut scored: Vec<(f32, &MemoryEntry)> = Vec::new();
+                for (kind, text) in &texts {
+                    if let Some(e) = self.entries.iter().rev().find(|e| &e.kind == kind && &e.text == text) {
+                        let s = cosine(&qv, &e.vector);
+                        if s > 0.1 && !scored.iter().any(|(_, x)| std::ptr::eq(*x, e)) { scored.push((s, e)); }
+                    }
+                }
+                if !scored.is_empty() { scored.sort_by(|a, b| b.0.total_cmp(&a.0)); scored.truncate(limit); return scored; }
+            }
+        }
         let q = embed(query);
         let mut scored: Vec<_> = self.entries.iter().map(|e| (cosine(&q, &e.vector), e)).filter(|(s, _)| *s > 0.1).collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -167,6 +347,32 @@ mod tests {
         let hits = m.similar("open contacts app", 1);
         assert_eq!(hits[0].1.text, "open contacts manager app");
         assert!(m.planner_context("contacts").contains("Memory"));
+        assert_eq!(embed("x").len(), EMBED_DIM);
+    }
+    #[test] fn libsql_migrates_jsonl_and_reuses_proven_path() {
+        let dir = std::env::temp_dir().join(format!("tinydroid-mem-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("memory.jsonl");
+        std::fs::write(&jsonl, "{\"kind\":\"goal\",\"text\":\"open contacts manager\"}\n{\"kind\":\"run\",\"text\":\"goal=open contacts passed=true\"}\n").unwrap();
+        let path = jsonl.to_string_lossy().into_owned();
+        assert!(db_path_for(&path).ends_with("memory.db"));
+        let mut m = Memory::load(Some(path.clone()));
+        assert!(m.conn.is_some(), "libSQL should open");
+        assert_eq!(m.entries.len(), 2, "JSONL migrated");
+        assert!(std::path::Path::new(&db_path_for(&path)).exists());
+        // Second load must not duplicate the migration.
+        let mut m = Memory::load(Some(path.clone()));
+        assert_eq!(m.entries.len(), 2);
+        m.record("screen", "abc123 contacts list");
+        let hits = m.similar("contacts manager", 2);
+        assert!(!hits.is_empty());
+        let steps = vec![StepRecord { step: 1, task: "Open".into(), screen_hash: "screen1".into(), tree_empty: true, action: "{\"tool\":\"tap\",\"x\":1,\"y\":2}".into() }];
+        m.record_proven("open contacts", &steps);
+        assert_eq!(m.proven_action("open contacts", "Open", "screen1").as_deref(), Some("{\"tool\":\"tap\",\"x\":1,\"y\":2}"));
+        assert!(m.proven_action("open contacts", "Open", "other").is_none());
+        assert!(m.graph_summary().contains("proven 1"), "{}", m.graph_summary());
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test] fn task_from_goal() { assert_eq!(Task::from_goal("x")[0].max_retries, 1); let t = Task::from_goal("open app then tap add; save"); assert_eq!(t.len(), 3); assert_eq!(t[1].title, "tap add"); }
     #[test] fn crud_goal_splits_into_four_verified_tasks() {
@@ -175,10 +381,9 @@ mod tests {
         assert!(t[0].title.starts_with("Open the Contacts"));
         assert!(t[1].title.starts_with("Create")); assert!(t[2].title.starts_with("Read"));
         assert!(t[3].title.starts_with("Update")); assert!(t[4].title.starts_with("Delete"));
-        // The exact premature summary from the field must be rejected.
         assert!(t[1].validate_done("Contacts app is open. CRUD can be tested via + NEW. Task complete.", 0, false).is_err());
-        assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 1, true).is_err()); // too few actions
-        assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 3, false).is_err()); // never typed
+        assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 1, true).is_err());
+        assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 3, false).is_err());
         assert!(t[1].validate_done("Created TinyTest and saved it; it is in the list", 3, true).is_ok());
         assert!(t[4].validate_done("Deleted TinyTest; it is gone from the list", 2, false).is_ok());
     }
