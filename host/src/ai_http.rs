@@ -249,22 +249,59 @@ fn retry_delay_with_wait(status: u16, attempt: usize, server_wait: Option<Durati
         let wait = server_wait.map(|w| w + Duration::from_secs(1)).unwrap_or(backoff);
         return Some(wait.max(backoff).min(Duration::from_secs(70)));
     }
-    if attempt >= 2 {
+    if attempt >= 5 {
         return None;
     }
     if status >= 500 {
-        Some(Duration::from_secs(1 << attempt))
+        Some(Duration::from_secs((1 << attempt).min(16)))
     } else {
         None
     }
 }
 
 fn transport_retry_delay(attempt: usize) -> Option<Duration> {
-    if attempt >= 2 {
+    // 6 attempts total (attempt 0..=5), backoff 1/2/4/8/16s between them.
+    if attempt >= 5 {
         None
     } else {
-        Some(Duration::from_secs(1 << attempt))
+        Some(Duration::from_secs((1 << attempt).min(16)))
     }
+}
+
+/// One-line, key-redacted detail for logs/errors: never leak the API key,
+/// never let a provider body break the log into many lines.
+fn sanitize_detail(text: &str, api_key: Option<&str>) -> String {
+    let mut out = text.replace(['\n', '\r'], " ");
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        out = out.replace(key, "[redacted]");
+    }
+    out.chars().take(1000).collect()
+}
+
+/// Full transport error detail: ureq Display, kind, message, url, and the
+/// underlying io/TLS source chain (e.g. "Connection reset", DNS, timeout).
+/// Previously only `kind` was logged, so every failure read "Network Error".
+fn transport_detail(error: &ureq::Transport, api_key: Option<&str>) -> String {
+    use std::error::Error as _;
+    let mut detail = format!("kind={} display={error}", error.kind());
+    if let Some(message) = error.message() {
+        detail.push_str(&format!(" message={message}"));
+    }
+    if let Some(url) = error.url() {
+        detail.push_str(&format!(" url={url}"));
+    }
+    let mut source = error.source();
+    while let Some(err) = source {
+        detail.push_str(&format!(" source={err}"));
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            detail.push_str(&format!(" io_kind={:?}", io.kind()));
+            if let Some(code) = io.raw_os_error() {
+                detail.push_str(&format!(" os_error={code}"));
+            }
+        }
+        source = err.source();
+    }
+    sanitize_detail(&detail, api_key)
 }
 
 pub fn build_request_body(model: &str, messages: &[Message]) -> String {
@@ -302,9 +339,9 @@ pub fn build_request_body(model: &str, messages: &[Message]) -> String {
     )
 }
 
-fn error_snippet(body: &str) -> String {
-    let msg = json_field(body, "message").unwrap_or_else(|| body.chars().take(300).collect());
-    msg.chars().take(300).collect::<String>().replace(['\n', '\r'], " ")
+fn error_snippet_redacted(body: &str, api_key: Option<&str>) -> String {
+    let msg = json_field(body, "message").unwrap_or_else(|| body.to_string());
+    sanitize_detail(&msg, api_key)
 }
 
 pub fn chat(
@@ -323,12 +360,12 @@ pub fn chat(
         consent_remote_screenshots,
     )?;
     let body = build_request_body(model, messages);
-    eprintln!("AI LLM request: model={model} endpoint={endpoint} vision={sends_image} body_bytes={} key={}", body.len(), if api_key.is_some() { "present" } else { "missing" });
+    eprintln!("AI LLM request: model={model} endpoint={endpoint} vision={sends_image} body_bytes={} key={} timeouts=connect15s/read90s/write30s/overall120s retries=6", body.len(), if api_key.is_some() { "present" } else { "missing" });
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(45))
-        .timeout_write(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(90))
+        .timeout_write(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
         .build();
     let mut request = agent
         .post(endpoint)
@@ -339,22 +376,28 @@ pub fn chat(
     }
     let started = std::time::Instant::now();
     for attempt in 0..6 {
-        eprintln!("AI LLM attempt {} elapsed={}s", attempt + 1, started.elapsed().as_secs());
+        eprintln!("AI LLM attempt {}/6 elapsed={}s", attempt + 1, started.elapsed().as_secs());
         match request.clone().send_string(&body) {
             Ok(response) => {
                 let status = response.status();
                 let mut text = String::new();
                 response.into_reader().take(4 * 1024 * 1024).read_to_string(&mut text)
-                    .map_err(|e| format!("LLM response read failed after {}s: {e}", started.elapsed().as_secs()))?;
+                    .map_err(|e| {
+                        let detail = sanitize_detail(&format!("{e} io_kind={:?} os_error={:?}", e.kind(), e.raw_os_error()), api_key);
+                        eprintln!("AI LLM response read error: status={status} attempt={} elapsed={}s detail={detail}", attempt + 1, started.elapsed().as_secs());
+                        format!("LLM response read failed after {}s: {detail}", started.elapsed().as_secs())
+                    })?;
                 eprintln!("AI LLM response: status={status} elapsed={}s bytes={}", started.elapsed().as_secs(), text.len());
-                return extract_content(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet(&text)));
+                return extract_content(&text).ok_or_else(|| format!("LLM response did not contain message.content: {}", error_snippet_redacted(&text, api_key)));
             }
             Err(ureq::Error::Status(status, response)) => {
                 let retry_after = response.header("Retry-After").map(|h| h.to_string());
+                let status_text = response.status_text().to_string();
                 let mut text = String::new();
-                let _ = response.into_reader().take(8192).read_to_string(&mut text);
-                let snippet = error_snippet(&text);
-                eprintln!("AI LLM HTTP error: status={status} attempt={} elapsed={}s detail={snippet}", attempt + 1, started.elapsed().as_secs());
+                let read_result = response.into_reader().take(8192).read_to_string(&mut text);
+                let snippet = error_snippet_redacted(&text, api_key);
+                let body_detail = sanitize_detail(&text, api_key);
+                eprintln!("AI LLM HTTP error: status={status} status_text={status_text} attempt={}/6 elapsed={}s retry_after={} detail={snippet} body={body_detail}{}", attempt + 1, started.elapsed().as_secs(), retry_after.as_deref().unwrap_or("none"), read_result.map(|_| String::new()).unwrap_or_else(|e| format!(" body_read_error={e} io_kind={:?}", e.kind())));
                 let server_wait = if status == 429 { rate_limit_wait(retry_after.as_deref(), &text) } else { None };
                 if let Some(delay) = retry_delay_with_wait(status, attempt, server_wait) {
                     eprintln!("AI LLM retrying in {:.1}s{}", delay.as_secs_f64(), if server_wait.is_some() { " (server rate-limit wait)" } else { "" });
@@ -364,13 +407,14 @@ pub fn chat(
                 return Err(format!("LLM HTTP error {status}: {snippet}"));
             }
             Err(ureq::Error::Transport(error)) => {
-                eprintln!("AI LLM transport error: kind={} attempt={} elapsed={}s", error.kind(), attempt + 1, started.elapsed().as_secs());
+                let detail = transport_detail(&error, api_key);
+                eprintln!("AI LLM transport error: attempt={}/6 elapsed={}s detail={detail}", attempt + 1, started.elapsed().as_secs());
                 if let Some(delay) = transport_retry_delay(attempt) {
                     eprintln!("AI LLM retrying in {}s", delay.as_secs());
                     std::thread::sleep(delay);
                     continue;
                 }
-                return Err(format!("LLM request failed after {}s: {} (check endpoint, model, key, network)", started.elapsed().as_secs(), error.kind()));
+                return Err(format!("LLM request failed after {}s (6 attempts): {detail} (check endpoint, model, key, network)", started.elapsed().as_secs()));
             }
         }
     }
@@ -454,10 +498,23 @@ mod tests {
         assert!(delay > Duration::from_secs(32) && delay <= Duration::from_secs(70));
         assert_eq!(rate_limit_wait(Some("12"), ""), Some(Duration::from_secs(12)));
         assert!(rate_limit_wait(None, "try again in 1m2.5s").unwrap() > Duration::from_secs(62));
-        assert_eq!(retry_delay(503, 1), Some(Duration::from_secs(2))); assert_eq!(retry_delay(503, 2), None);
+        assert_eq!(retry_delay(503, 1), Some(Duration::from_secs(2)));
+        assert_eq!(retry_delay(503, 4), Some(Duration::from_secs(16)));
+        assert_eq!(retry_delay(503, 5), None);
         assert_eq!(retry_delay(400, 0), None);
+        // 6 transport attempts, backoff 1/2/4/8/16s.
         assert_eq!(transport_retry_delay(0), Some(Duration::from_secs(1)));
         assert_eq!(transport_retry_delay(1), Some(Duration::from_secs(2)));
-        assert_eq!(transport_retry_delay(2), None);
+        assert_eq!(transport_retry_delay(2), Some(Duration::from_secs(4)));
+        assert_eq!(transport_retry_delay(3), Some(Duration::from_secs(8)));
+        assert_eq!(transport_retry_delay(4), Some(Duration::from_secs(16)));
+        assert_eq!(transport_retry_delay(5), None);
+    }
+
+    #[test]
+    fn sanitize_detail_redacts_key_and_flattens() {
+        let out = sanitize_detail("line1\nkey=secret123\rline2", Some("secret123"));
+        assert_eq!(out, "line1 key=[redacted] line2");
+        assert_eq!(error_snippet_redacted(r#"{"error":{"message":"bad secret123"}}"#, Some("secret123")), "bad [redacted]");
     }
 }
