@@ -281,6 +281,11 @@ mod serve_script_tests {
     }
 }
 fn main() {
+    // Isolated LLM HTTP worker: a fresh copy of this exe that only does the
+    // HTTPS request (stdin body -> stdout reply) and exits, before any
+    // emulator/heap-packing init can corrupt its TLS buffers (10014 /
+    // "cannot decrypt peer's message" when HTTP ran in the packed process).
+    if std::env::args().any(|a| a == "--ai-http-worker") { std::process::exit(ai_http::run_worker()); }
     // a panic that nobody waits for ends all of it, whichever thread it is in
     let tell = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| if !tinydroid_core::a64::trap::heard(i) { tell(i); std::process::abort() }));

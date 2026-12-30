@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -417,6 +417,124 @@ fn read_body<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, (Vec<u8>, 
     Ok(out)
 }
 
+/// Worker protocol: the parent sends the already-built request JSON on the
+/// child's stdin; endpoint/model/key/flags ride the environment (never argv,
+/// so the key stays out of process listings); the child prints exactly one
+/// JSON line on stdout. All human logs stay on stderr, inherited by parent.
+fn encode_worker_result(result: &Result<ChatReply, String>) -> String {
+    match result {
+        Ok(r) => format!("{{\"ok\":true,\"content\":{},\"reasoning\":{},\"finish_reason\":{}}}", json_string(&r.content), json_string(&r.reasoning), json_string(&r.finish_reason)),
+        Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json_string(e)),
+    }
+}
+
+fn decode_worker_result(line: &str) -> Result<ChatReply, String> {
+    match json_bool(line, "ok") {
+        Some(true) => Ok(ChatReply {
+            content: json_field(line, "content").ok_or("AI HTTP worker reply missing content")?,
+            reasoning: json_field(line, "reasoning").unwrap_or_default(),
+            finish_reason: json_field(line, "finish_reason").unwrap_or_default(),
+        }),
+        Some(false) => Err(json_field(line, "error").unwrap_or_else(|| "AI HTTP worker failed".into())),
+        None => Err(format!("AI HTTP worker sent unparseable reply: {}", truncate_log(line, 300))),
+    }
+}
+
+fn use_worker() -> bool {
+    std::env::var("TINYDROID_AI_HTTP_IN_PROCESS").map_or(true, |v| v != "1")
+        && std::env::var("TINYDROID_AI_HTTP_WORKER").map_or(true, |v| v != "1")
+}
+
+/// Entry for `--ai-http-worker`: a fresh copy of this exe that never starts
+/// the emulator, so TinyDroid's heap packing cannot decommit/corrupt the
+/// buffers under the TLS socket (Windows 10014 / "cannot decrypt peer").
+/// Must be called before any emulator/heap init in main().
+pub fn run_worker() -> i32 {
+    let endpoint = std::env::var("TINYDROID_AI_WORKER_ENDPOINT").unwrap_or_default();
+    let model = std::env::var("TINYDROID_AI_WORKER_MODEL").unwrap_or_default();
+    let key = std::env::var("TINYDROID_AI_WORKER_KEY").ok().filter(|k| !k.is_empty());
+    let vision = std::env::var("TINYDROID_AI_WORKER_VISION").map_or(false, |v| v == "1");
+    let consent = std::env::var("TINYDROID_AI_WORKER_CONSENT").map_or(false, |v| v == "1");
+    let mut body = String::new();
+    let result = std::io::stdin().read_to_string(&mut body)
+        .map_err(|e| format!("AI HTTP worker cannot read request stdin: {e}"))
+        .and_then(|_| validate_endpoint(&endpoint, key.is_some(), vision, consent))
+        .and_then(|_| chat_direct(&endpoint, &model, key.as_deref(), &body, vision));
+    let line = encode_worker_result(&result);
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+    0
+}
+
+fn chat_via_worker(endpoint: &str, model: &str, api_key: Option<&str>, body: &str, sends_image: bool, consent: bool) -> Result<ChatReply, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find own exe for AI HTTP worker: {e}"))?;
+    eprintln!("AI LLM worker: spawning isolated child process {} --ai-http-worker (heap packing cannot touch its TLS buffers)", exe.display());
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--ai-http-worker")
+        .env("TINYDROID_AI_HTTP_WORKER", "1")
+        .env("TINYDROID_AI_WORKER_ENDPOINT", endpoint)
+        .env("TINYDROID_AI_WORKER_MODEL", model)
+        .env("TINYDROID_AI_WORKER_VISION", if sends_image { "1" } else { "0" })
+        .env("TINYDROID_AI_WORKER_CONSENT", if consent { "1" } else { "0" })
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit());
+    match api_key {
+        Some(key) => { cmd.env("TINYDROID_AI_WORKER_KEY", key); }
+        None => { cmd.env_remove("TINYDROID_AI_WORKER_KEY"); }
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("cannot spawn AI HTTP worker {}: {e}", exe.display()))?;
+    let pid = child.id();
+    // Write the body on a side thread so a large request cannot deadlock
+    // against the child's stdout pipe.
+    let mut stdin = child.stdin.take().ok_or("AI HTTP worker stdin unavailable")?;
+    let owned = body.to_string();
+    let writer = std::thread::spawn(move || { let _ = stdin.write_all(owned.as_bytes()); let _ = stdin.flush(); });
+    let mut stdout = child.stdout.take().ok_or("AI HTTP worker stdout unavailable")?;
+    let started = std::time::Instant::now();
+    // Child retries cap out well under this; kill a truly stuck worker so
+    // the step fails with a clear error instead of hanging forever.
+    let deadline = Duration::from_secs(900);
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = writer.join();
+                    return Err(format!("AI HTTP worker pid={pid} timed out after {}s and was killed", deadline.as_secs()));
+                }
+                // Drain what is available without blocking the deadline check
+                // on platforms where the pipe read would wait: the reply is
+                // one small line, so a short sleep-poll is enough; final
+                // drain below reads to EOF after exit.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("AI HTTP worker pid={pid} wait failed: {e}")),
+        }
+    };
+    let _ = writer.join();
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("AI HTTP worker pid={pid} stdout read failed: {e}")),
+        }
+    }
+    let text = String::from_utf8_lossy(&out);
+    let line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    eprintln!("AI LLM worker: pid={pid} exited status={status} elapsed={}s reply_bytes={}", started.elapsed().as_secs(), out.len());
+    if line.is_empty() {
+        return Err(format!("AI HTTP worker pid={pid} exited {status} with no reply on stdout (see its stderr logs above)"));
+    }
+    decode_worker_result(line)
+}
+
 pub fn chat(
     endpoint: &str,
     model: &str,
@@ -433,6 +551,21 @@ pub fn chat(
         consent_remote_screenshots,
     )?;
     let body = build_request_body(model, messages);
+    if use_worker() {
+        return chat_via_worker(endpoint, model, api_key, &body, sends_image, consent_remote_screenshots);
+    }
+    eprintln!("AI LLM worker: disabled (TINYDROID_AI_HTTP_IN_PROCESS=1), HTTP runs in-process");
+    chat_direct(endpoint, model, api_key, &body, sends_image)
+}
+
+fn chat_direct(
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&str>,
+    body: &str,
+    sends_image: bool,
+) -> Result<ChatReply, String> {
+    let body = body.to_string();
     eprintln!("AI LLM request: model={model} endpoint={endpoint} vision={sends_image} body_bytes={} key={} timeouts=connect15s/read90s/write30s/overall120s retries=6", body.len(), if api_key.is_some() { "present" } else { "missing" });
     eprintln!("AI LLM request headers: Content-Type=application/json Accept=application/json Accept-Encoding=identity Connection=close Authorization={}", if api_key.is_some() { "Bearer [redacted]" } else { "none" });
     eprintln!("AI LLM request body: {}", loggable_request(&body, api_key));
@@ -631,6 +764,19 @@ mod tests {
         let truncated = loggable_response(&long, None);
         assert!(truncated.contains("[truncated 1000 chars]"));
         assert_eq!(loggable_response("bad secret123", Some("secret123")), "bad [redacted]");
+    }
+
+    #[test]
+    fn worker_result_round_trips() {
+        let ok = Ok(ChatReply { content: "{\"tool\":\"tap\",\"x\":1}".into(), reasoning: "think\nstep".into(), finish_reason: "stop".into() });
+        let back = decode_worker_result(&encode_worker_result(&ok)).unwrap();
+        assert_eq!(back.content, ok.as_ref().unwrap().content);
+        assert_eq!(back.reasoning, "think\nstep");
+        assert_eq!(back.finish_reason, "stop");
+        let err: Result<ChatReply, String> = Err("LLM HTTP error 429: slow down".into());
+        assert_eq!(decode_worker_result(&encode_worker_result(&err)).unwrap_err(), "LLM HTTP error 429: slow down");
+        assert!(decode_worker_result("not json").is_err());
+        assert!(decode_worker_result("").is_err());
     }
 
     #[test]
