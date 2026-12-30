@@ -33,6 +33,7 @@ mod web;
 mod card;
 mod vault;
 mod ai;
+mod ai_agent;
 mod ai_http;
 use ai::RunSignal;
 use std::sync::{Arc, Mutex};
@@ -197,6 +198,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --ai-screenshot-dir DIR directory for saved step screenshots (default ai-screenshots)
   --ai-package PKG launch and keep this package in front
   --ai-report FILE write a JSON pass/fail report
+  --ai-memory FILE graph/vector memory JSONL for planner context
   --app FILE       install an APK for this run (repeatable); APKs in storage/data/app stay.
                    An archive (.xapk .apks .apkm .zip) is installed for good, a folder with base.apk and its parts is used where it is
   --net            let apps use the network of this computer
@@ -219,7 +221,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --script \"...\"  headless: wait ms; tap x y; swipe x y x y ms; key n; text s; rotate 0|1; shot f.png; mem.
                    What touches or reads an app (tap, swipe, key, text ...) works for apps under development (android:debuggable)
   --log 2..7       least important message to print";
-struct Opt { link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, ai_endpoint: String, ai_model: String, ai_max_steps: usize, ai_save: Option<String>, ai_replay: Option<String>, ai_vision: bool, ai_consent_screenshots: bool, ai_package: Option<String>, ai_report: Option<String>, ai_screenshot_dir: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
+struct Opt { link: Option<String>, speaks: Option<String>, console: bool, #[cfg(windows)] window: bool, #[cfg(windows)] from: isize, #[cfg(windows)] died: Option<String>, #[cfg(windows)] rose: Option<u32>, nopack: bool, program: bool, adb: Option<u16>, afds: Option<String>, serve: Option<u16>, fds: Option<String>, proxy: Option<String>, apk: String, apps: Vec<String>, open: Option<String>, age: f64, share: String, script: String, ai_endpoint: String, ai_model: String, ai_max_steps: usize, ai_save: Option<String>, ai_replay: Option<String>, ai_vision: bool, ai_consent_screenshots: bool, ai_package: Option<String>, ai_report: Option<String>, ai_memory: Option<String>, ai_screenshot_dir: String, cfg: Config, trace: u32, sys: String, data: String, dex: String, quiet: i32, stats: bool }
 /// The kinds of --trace, by name
 fn traces(v: &str) -> u32 { v.split(',').map(|t| match t { "class" => T_CLASS, "call" => T_CALL, "exc" => T_EXC, "native" => T_NATIVE, "gc" => T_GC, "thread" => T_THREAD, "jni" => T_JNI, "svc" => T_SVC, "step" => T_STEP, "slow" => T_SLOW, _ => 0 }).fold(0, |x, y| x | y) }
 fn serve_ai_goal(cmds: &[String]) -> Result<Option<&str>, String> {
@@ -262,7 +264,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 25, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_screenshot_dir: "ai-screenshots".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 25, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_memory: None, ai_screenshot_dir: "ai-screenshots".into(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     let mut raw: Vec<String> = vec![];
@@ -313,6 +315,7 @@ fn main() {
             "--ai-consent-screenshots" => { o.ai_consent_screenshots = true; i -= 1; }
             "--ai-package" => o.ai_package = Some(v),
             "--ai-report" => o.ai_report = Some(v),
+            "--ai-memory" => o.ai_memory = Some(v),
             "--ai-screenshot-dir" => o.ai_screenshot_dir = v,
             "--sys" => o.sys = v,
             "--data" => o.data = v,
@@ -575,7 +578,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
     };
     if page.is_some() {
         if let Some(goal) = serve_ai_goal(&cmds)? {
-            let config = ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) };
+            let config = ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), memory: o.ai_memory.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) };
             at.set(0);
             // exposed to JS via WebSocket; the AI loop writes transcript/status messages
             let _ = page.as_ref().map(|p| p.borrow_mut().tell(&format!("ai-goal {}", goal)));
@@ -642,7 +645,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
         // the hands of a script. They are a program's, not a person's: for an app under development, or it ends here
         macro_rules! hand { () => { match m.robot() { Ok(r) => r, Err(e) => { leave(&mut m); return Err(format!("{}: {e}", w[0])); } } } }
         match w[0] {
-            "ai" => ai::run(&mut m, c[3..].trim(), &ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) }, &mut run_for, ai_view.clone())?,
+            "ai" => ai::run(&mut m, c[3..].trim(), &ai::Config { endpoint: o.ai_endpoint.clone(), model: o.ai_model.clone(), max_steps: o.ai_max_steps, save: o.ai_save.clone(), replay: o.ai_replay.clone(), vision: o.ai_vision, consent_remote_screenshots: o.ai_consent_screenshots, package: o.ai_package.clone(), report: o.ai_report.clone(), memory: o.ai_memory.clone(), screenshot_dir: o.ai_screenshot_dir.clone(), controls: ai::shared_controls().clone(), run_signal: Some(run_signal_clone.clone()) }, &mut run_for, ai_view.clone())?,
             "wait" => run_for(&mut m, f(1) as u64, false),
             // the test app (tests/suite), for as long as it takes
             "suite" => { let e = std::time::Instant::now() + std::time::Duration::from_millis(f(1) as u64); while !SUITE.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < e { run_for(&mut m, 100, false); } run_for(&mut m, 300, false); }
