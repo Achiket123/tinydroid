@@ -34,6 +34,22 @@ watcher:
   stable_ms: 700
   max_wait_ms: 8000
 
+# Text-aware watcher OCR fallback. The watcher always uses view-tree text
+# plus 16x32 tile hashes, so one changed digit/word is not dismissed as
+# unchanged just because the global diff is below threshold. OCR adds real
+# text/boxes when tree text is missing/sparse or a small tile change could
+# be text. It runs only on the stable keyframe, never on watcher samples.
+# mode: auto (default), on (every keyframe), off, required (fail if OCR
+# cannot run). auto/on use an external tesseract-compatible executable
+# auto-detected on PATH; if it is absent, the run continues with
+# tree/tile/vision and logs OCR unavailable once. command is one executable
+# name/path, not a shell command. Install tesseract only if you want OCR.
+ocr:
+  mode: auto
+  command: tesseract
+  language: eng
+  timeout_ms: 5000
+
 vision: true
 consent_screenshots: true
 memory: memory.jsonl

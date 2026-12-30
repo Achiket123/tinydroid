@@ -34,6 +34,11 @@ pub struct FileConfig {
     pub watcher_threshold_pct: Option<f64>,
     pub watcher_stable_ms: Option<u64>,
     pub watcher_max_wait_ms: Option<u64>,
+    /// auto | on | off | required (external tesseract-compatible OCR).
+    pub ocr_mode: Option<String>,
+    pub ocr_command: Option<String>,
+    pub ocr_language: Option<String>,
+    pub ocr_timeout_ms: Option<u64>,
     pub package: Option<String>,
     pub report: Option<String>,
     pub save: Option<String>,
@@ -92,8 +97,8 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
             continue;
         }
         if indent == 0 { section.clear(); }
-        // Nested screenshot/watcher keys get their section prefix; ai: is transparent.
-        let key = if (section == "screenshot" || section == "watcher") && !key.starts_with(&format!("{section}_")) {
+        // Nested screenshot/watcher/ocr keys get their section prefix; ai: is transparent.
+        let key = if (section == "screenshot" || section == "watcher" || section == "ocr") && !key.starts_with(&format!("{section}_")) {
             format!("{section}_{key}")
         } else { key };
         let bad = |what: &str| format!("line {line_no}: {key} must be {what}, got {value:?}");
@@ -125,6 +130,29 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
             "watcher_threshold" | "watcher_threshold_pct" | "ai_watcher_threshold" => c.watcher_threshold_pct = Some(value.trim_end_matches('%').parse().map_err(|_| bad("a number (percent)"))?),
             "watcher_stable_ms" | "ai_watcher_stable_ms" => u(&mut c.watcher_stable_ms)?,
             "watcher_max_wait_ms" | "watcher_max_wait" | "ai_watcher_max_wait_ms" => u(&mut c.watcher_max_wait_ms)?,
+            "ocr" | "ocr_mode" | "ocr_enabled" | "ai_ocr" => {
+                let mode = unquote(value).to_ascii_lowercase();
+                c.ocr_mode = Some(match mode.as_str() {
+                    "auto" => "auto".into(),
+                    "on" | "true" | "yes" | "enabled" | "enable" | "1" => "on".into(),
+                    "off" | "false" | "no" | "disabled" | "disable" | "0" | "none" => "off".into(),
+                    "required" | "require" => "required".into(),
+                    _ => return Err(bad("auto, on, off or required")),
+                });
+            }
+            "ocr_command" | "ai_ocr_command" => c.ocr_command = Some(s()),
+            "ocr_language" | "ocr_lang" | "ai_ocr_language" => {
+                let language = s();
+                if language.is_empty() || language.len() > 64 || !language.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '+' | '-')) {
+                    return Err(bad("a tesseract language such as eng or eng+hin"));
+                }
+                c.ocr_language = Some(language);
+            }
+            "ocr_timeout_ms" | "ai_ocr_timeout_ms" => u(&mut c.ocr_timeout_ms)?,
+            "ocr_timeout_secs" | "ocr_timeout" => {
+                let secs: u64 = value.parse().map_err(|_| bad("a whole number"))?;
+                c.ocr_timeout_ms = Some(secs.saturating_mul(1000));
+            }
             "package" | "ai_package" => c.package = Some(s()),
             "report" | "ai_report" => c.report = Some(s()),
             "save" | "ai_save" => c.save = Some(s()),
@@ -169,6 +197,13 @@ mod tests {
         assert_eq!(w.watcher_stable_ms, Some(500));
         assert_eq!(w.watcher_max_wait_ms, Some(6000));
         assert_eq!(parse("watcher_fps: 3\n").unwrap().watcher_fps, Some(3));
+        let o = parse("ocr:\n  mode: auto\n  command: tesseract\n  language: eng+hin\n  timeout_ms: 4000\n").unwrap();
+        assert_eq!(o.ocr_mode.as_deref(), Some("auto"));
+        assert_eq!(o.ocr_command.as_deref(), Some("tesseract"));
+        assert_eq!(o.ocr_language.as_deref(), Some("eng+hin"));
+        assert_eq!(o.ocr_timeout_ms, Some(4000));
+        assert_eq!(parse("ocr: off\n").unwrap().ocr_mode.as_deref(), Some("off"));
+        assert_eq!(parse("ocr: true\n").unwrap().ocr_mode.as_deref(), Some("on"));
     }
 
     #[test]
@@ -177,5 +212,7 @@ mod tests {
         assert!(parse("vision: maybe\n").is_err());
         assert!(parse("max_steps: many\n").is_err());
         assert!(parse("just words\n").is_err());
+        assert!(parse("ocr: sometimes\n").is_err());
+        assert!(parse("ocr:\n  language: eng;rm\n").is_err());
     }
 }

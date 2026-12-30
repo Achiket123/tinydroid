@@ -52,6 +52,8 @@ To launch the debuggable Contacts Manager app and run an AI-assisted UI test:
 
 Each AI step saves an annotated JPEG under `ai-screenshots/run-<timestamp>-<pid>-<sequence>/` by default, whether or not the model receives vision. Add `--ai-vision` to send those screenshots to a vision-capable model. Set `--ai-screenshot-dir DIR` to choose another parent directory.
 
+The frame watcher is text-aware and framework-agnostic: view-tree/accessibility text plus 16x32 tile hashes decide whether a stable keyframe contains an important small change, so one changed digit is not treated as unchanged merely because the global image diff is tiny. An optional OCR fallback (`--ai-ocr auto|on|off|required`, default `auto`) runs an external tesseract-compatible executable on the stable keyframe when tree text is sparse or a local tile change could be text. If `tesseract` is not on PATH, auto/on modes log that once and continue with tree/tile/vision; install tesseract or set `ocr.command` in `config.yaml` to enable OCR text and boxes.
+
 ## How it fits into 50 MB
 
 Emulators run a whole phone: a kernel, its drivers, some hundred processes. Tinydroid leaves the phone away and keeps what apps see of it.
