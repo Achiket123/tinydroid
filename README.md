@@ -32,7 +32,12 @@ It is experimental. Most of the open-source apps we tried work, some do not: see
 
     ./tinydroid --serve 8080 --net
 
-and open http://localhost:8080.
+and open http://localhost:8080. Several tabs may watch at once (up to 8
+viewers): frames, sound and the AI panel are broadcast to all of them, input
+is accepted from any tab, and a slow tab skips frames and then gets a full
+refresh instead of disconnecting the others. If a connection does drop, the
+page reconnects with exponential backoff and logs the close code in the
+browser console; the server logs each viewer connect/close with its reason.
 
 **Browser**: the same runtime as WebAssembly, slower, without a JIT. See [building.md](docs/building.md).
 
