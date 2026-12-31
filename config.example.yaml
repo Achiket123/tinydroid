@@ -67,6 +67,29 @@ ocr:
   language: eng
   timeout_ms: 5000
 
+# Delta storyboard stitching: while the watcher waits for a stable
+# keyframe it keeps changed intermediate frames, selects the changed
+# regions (transient toast/dialog/loading first), and stitches
+# before + crops with +ms labels + final into step-XXX-storyboard.jpg
+# beside the step screenshot. Host events (template_changed,
+# transient_text, dialog_opened/closed, loading_started/finished,
+# value_visible_outside_input, error_text, no_change) feed the outcome
+# checker, ledger, context packet and report. Transient crops get
+# bounded OCR (max 3) respecting the ocr: settings above.
+# send: auto (default, token-saving) sends the storyboard image only
+# when evidence is transient/ambiguous, final+storyboard when stuck,
+# final frame otherwise, and no image when the screen is unchanged and
+# tree/OCR text is sufficient. always sends it whenever regions
+# changed; never keeps it as an artifact only. Coordinates always stay
+# final-frame original pixels; the storyboard is evidence only.
+storyboard:
+  enabled: true
+  max_crops: 4
+  max_dim: 960
+  quality: 40
+  max_kb: 24
+  send: auto
+
 # Deterministic graph exploration (explore command, no LLM key needed):
 #   .\tinydroid.exe --serve 8080 --net --ai-package com.example.contacts_manager explore "Contacts manager"
 # Screen = node, button = edge (view tree + OCR boxes). Safe mode records

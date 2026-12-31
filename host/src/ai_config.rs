@@ -50,6 +50,14 @@ pub struct FileConfig {
     pub ocr_command: Option<String>,
     pub ocr_language: Option<String>,
     pub ocr_timeout_ms: Option<u64>,
+    /// Delta storyboard stitching of watcher intermediate frames.
+    pub storyboard_enabled: Option<bool>,
+    pub storyboard_max_crops: Option<usize>,
+    pub storyboard_max_dim: Option<usize>,
+    pub storyboard_quality: Option<i32>,
+    pub storyboard_max_bytes: Option<usize>,
+    /// auto | always | never (when the storyboard image is sent to the model).
+    pub storyboard_send: Option<String>,
     pub explore_max_depth: Option<usize>,
     pub explore_max_nodes: Option<usize>,
     pub explore_max_actions: Option<usize>,
@@ -127,7 +135,7 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
         }
         if indent == 0 { section.clear(); }
         // Nested screenshot/watcher/ocr keys get their section prefix; ai: is transparent.
-        let key = if (section == "screenshot" || section == "watcher" || section == "ocr" || section == "explore") && !key.starts_with(&format!("{section}_")) {
+        let key = if (section == "screenshot" || section == "watcher" || section == "ocr" || section == "explore" || section == "storyboard") && !key.starts_with(&format!("{section}_")) {
             format!("{section}_{key}")
         } else { key };
         let bad = |what: &str| format!("line {line_no}: {key} must be {what}, got {value:?}");
@@ -193,6 +201,21 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
             "ocr_timeout_secs" | "ocr_timeout" => {
                 let secs: u64 = value.parse().map_err(|_| bad("a whole number"))?;
                 c.ocr_timeout_ms = Some(secs.saturating_mul(1000));
+            }
+            "storyboard" | "storyboard_enabled" | "ai_storyboard" => b(&mut c.storyboard_enabled)?,
+            "storyboard_max_crops" | "storyboard_crops" | "ai_storyboard_max_crops" => z(&mut c.storyboard_max_crops)?,
+            "storyboard_max_dim" | "storyboard_size" | "ai_storyboard_max_dim" => z(&mut c.storyboard_max_dim)?,
+            "storyboard_quality" | "ai_storyboard_quality" => c.storyboard_quality = Some(value.parse().map_err(|_| bad("a whole number"))?),
+            "storyboard_max_bytes" | "storyboard_max_kb" | "ai_storyboard_max_bytes" => {
+                let v: usize = value.parse().map_err(|_| bad("a whole number"))?;
+                c.storyboard_max_bytes = Some(if key.ends_with("_kb") { v * 1024 } else { v });
+            }
+            "storyboard_send" | "storyboard_send_policy" | "storyboard_policy" | "ai_storyboard_send" => {
+                let policy = unquote(value).to_ascii_lowercase();
+                c.storyboard_send = Some(match policy.as_str() {
+                    "auto" | "always" | "never" => policy,
+                    _ => return Err(bad("auto, always or never")),
+                });
             }
             "explore_max_depth" | "ai_explore_max_depth" => z(&mut c.explore_max_depth)?,
             "explore_max_nodes" | "ai_explore_max_nodes" => z(&mut c.explore_max_nodes)?,
@@ -299,6 +322,15 @@ mod tests {
         assert!(parse("max_steps: many\n").is_err());
         assert!(parse("just words\n").is_err());
         assert!(parse("ocr: sometimes\n").is_err());
+        let sb = parse("storyboard:\n  enabled: true\n  max_crops: 3\n  max_dim: 840\n  quality: 45\n  max_kb: 20\n  send: auto\n").unwrap();
+        assert_eq!(sb.storyboard_enabled, Some(true));
+        assert_eq!(sb.storyboard_max_crops, Some(3));
+        assert_eq!(sb.storyboard_max_dim, Some(840));
+        assert_eq!(sb.storyboard_quality, Some(45));
+        assert_eq!(sb.storyboard_max_bytes, Some(20 * 1024));
+        assert_eq!(sb.storyboard_send.as_deref(), Some("auto"));
+        assert_eq!(parse("storyboard_send: never\n").unwrap().storyboard_send.as_deref(), Some("never"));
+        assert!(parse("storyboard:\n  send: sometimes\n").is_err());
         assert!(parse("ocr:\n  language: eng;rm\n").is_err());
     }
 }

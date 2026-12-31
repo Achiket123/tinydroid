@@ -107,6 +107,12 @@ impl Message {
         }
     }
 
+    pub fn with_images(role: impl Into<String>, text: impl Into<String>, jpeg_b64s: Vec<String>) -> Self {
+        let mut parts = vec![ContentPart::Text(text.into())];
+        parts.extend(jpeg_b64s.into_iter().map(ContentPart::ImageJpegBase64));
+        Message { role: role.into(), parts }
+    }
+
     pub fn has_image(&self) -> bool {
         self.parts.iter().any(|p| matches!(p, ContentPart::ImageJpegBase64(_)))
     }

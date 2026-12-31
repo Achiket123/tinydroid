@@ -73,6 +73,15 @@ pub enum CheckKind {
     DetailVisible(String),
     SuccessText,
     SearchEmpty,
+    /// Login outcome: an authenticated-area marker is visible and the
+    /// login form is gone. Markers are generic area words, not app labels.
+    AuthenticatedMarker,
+    /// Search outcome: after a search action, the query value is visible
+    /// in results or an empty state is shown.
+    SearchOutcome(String),
+    /// Toggle/state outcome: the visible state text changed from baseline
+    /// (on/off, enabled/disabled, checked, count, fingerprint).
+    StateChanged,
     ModelDoneWithEvidence,
 }
 impl CheckKind {
@@ -95,6 +104,9 @@ impl CheckKind {
             Self::DetailVisible(v) => format!("detail_visible({v:?})"),
             Self::SuccessText => "success_text".into(),
             Self::SearchEmpty => "search_empty".into(),
+            Self::AuthenticatedMarker => "authenticated_marker".into(),
+            Self::SearchOutcome(v) => format!("search_outcome({v:?})"),
+            Self::StateChanged => "state_changed".into(),
             Self::ModelDoneWithEvidence => "model_done_with_evidence".into(),
         }
     }
@@ -117,6 +129,9 @@ impl CheckKind {
             Self::DetailVisible(v) => format!("detail_visible\t{v}"),
             Self::SuccessText => "success_text".into(),
             Self::SearchEmpty => "search_empty".into(),
+            Self::AuthenticatedMarker => "authenticated_marker".into(),
+            Self::SearchOutcome(v) => format!("search_outcome\t{v}"),
+            Self::StateChanged => "state_changed".into(),
             Self::ModelDoneWithEvidence => "model_done_with_evidence".into(),
         }
     }
@@ -140,6 +155,9 @@ impl CheckKind {
             "detail_visible" => Self::DetailVisible(value.into()),
             "success_text" => Self::SuccessText,
             "search_empty" => Self::SearchEmpty,
+            "authenticated_marker" => Self::AuthenticatedMarker,
+            "search_outcome" => Self::SearchOutcome(value.into()),
+            "state_changed" => Self::StateChanged,
             "model_done_with_evidence" => Self::ModelDoneWithEvidence,
             _ => return None,
         })
@@ -192,18 +210,20 @@ impl HarnessTask {
         }
     }
     pub fn checks_satisfied(&self) -> bool {
+        // Outcome proof only: a legacy action_performed check (resumed
+        // state from an older build) is a role hint, never required proof.
         let mut groups: BTreeSet<&str> = BTreeSet::new();
-        for check in &self.success_checks {
+        for check in self.success_checks.iter().filter(|c| !matches!(c.kind, CheckKind::ActionPerformed(_))) {
             if check.group.is_empty() {
                 if !check.passed { return false; }
             } else { groups.insert(check.group.as_str()); }
         }
-        groups.iter().all(|g| self.success_checks.iter().any(|c| c.group == *g && c.passed))
+        groups.iter().all(|g| self.success_checks.iter().any(|c| c.group == *g && c.passed && !matches!(c.kind, CheckKind::ActionPerformed(_))))
     }
     pub fn pending_checks(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut groups_seen: BTreeSet<&str> = BTreeSet::new();
-        for check in &self.success_checks {
+        for check in self.success_checks.iter().filter(|c| !matches!(c.kind, CheckKind::ActionPerformed(_))) {
             if check.group.is_empty() {
                 if !check.passed { out.push(check.describe()); }
             } else if groups_seen.insert(check.group.as_str())
@@ -223,6 +243,13 @@ impl HarnessTask {
 #[derive(Clone, Debug, Default)]
 pub struct Observation {
     pub text: String,
+    /// Text seen only in intermediate (transient) frames between the
+    /// previous capture and this stable frame: toasts, banners, dialogs
+    /// that already disappeared. Generic host evidence, never app labels.
+    pub transient_text: String,
+    /// Generic host events for this capture (template_changed,
+    /// transient_text, dialog_opened, loading_finished, ...).
+    pub events: Vec<String>,
     pub normalized: String,
     pub tree: String,
     pub fingerprint: String,
@@ -238,9 +265,17 @@ impl Observation {
         let kind = classify_screen(&text, &tree);
         let template = template_of(&normalized, &tree, kind);
         let count = extract_count(&normalized);
-        Self { text, normalized, tree, fingerprint: fingerprint.into(), template, kind, count }
+        Self { text, transient_text: String::new(), events: vec![], normalized, tree, fingerprint: fingerprint.into(), template, kind, count }
     }
     pub fn contains(&self, value: &str) -> bool { has_phrase(&self.normalized, value) }
+    pub fn contains_transient(&self, value: &str) -> bool {
+        has_phrase(&normalize_words(&self.transient_text), value)
+    }
+    pub fn with_transient(mut self, transient_text: String, events: Vec<String>) -> Self {
+        self.transient_text = transient_text;
+        self.events = events;
+        self
+    }
     pub fn summary(&self) -> String {
         format!("screen={} template={} fingerprint={} count={}", self.kind.as_str(), self.template,
             &self.fingerprint[..8.min(self.fingerprint.len())],
@@ -263,13 +298,14 @@ pub struct LedgerEntry {
     pub diff: String,
     pub evidence_added: Vec<String>,
     pub check_results: Vec<String>,
+    pub events: Vec<String>,
     pub progress: String,
 }
 impl LedgerEntry {
     pub fn line(&self) -> String {
-        format!("step {} {} {} -> {} action={:?} labels={:?} typed={:?} roles={:?} diff={} evidence={:?} progress={}",
+        format!("step {} {} {} -> {} action={:?} labels={:?} typed={:?} roles_hint={:?} diff={} events={:?} evidence={:?} progress={}",
             self.step, self.task_id, self.before_template, self.after_template, self.action,
-            self.labels, self.typed, self.roles, self.diff, self.evidence_added, self.progress)
+            self.labels, self.typed, self.roles, self.diff, self.events, self.evidence_added, self.progress)
     }
 }
 
@@ -289,6 +325,9 @@ struct PendingAction {
 #[derive(Clone, Debug, Default)]
 pub struct ObserveOutcome {
     pub passed_evidence: Option<String>,
+    /// True when the checker passed on final evidence after the per-task
+    /// step budget was already exceeded: outcome proof wins over budget.
+    pub budget_grace: bool,
     pub check_results: Vec<String>,
     pub ledger: Option<LedgerEntry>,
     pub notes: Vec<String>,
@@ -448,7 +487,6 @@ fn crud_tasks(start: usize, value: &str) -> Vec<HarnessTask> {
         vec![
             check(CheckKind::TypedValueVisible(value.into())),
             check(CheckKind::ScreenTemplateNot("form".into())),
-            check(CheckKind::ActionPerformed(ActionRole::PrimarySubmit)),
             check(CheckKind::NoErrorText),
         ], 2, true, &["created", "saved", "added", "visible"]);
     create.inputs = vec![("test_value".into(), value.into())];
@@ -465,7 +503,6 @@ fn crud_tasks(start: usize, value: &str) -> Vec<HarnessTask> {
         vec![
             check(CheckKind::TypedValueVisible(edited.clone())),
             check(CheckKind::ScreenTemplateNot("form".into())),
-            check(CheckKind::ActionPerformed(ActionRole::PrimarySubmit)),
             check(CheckKind::NoErrorText),
         ], 2, true, &["updated", "edited", "saved", "changed", "visible"]);
     update.inputs = vec![("test_value".into(), value.into()), ("edited_value".into(), edited.clone())];
@@ -473,7 +510,6 @@ fn crud_tasks(start: usize, value: &str) -> Vec<HarnessTask> {
     let mut delete = task(start + 3, &format!("Delete: delete the {edited} item, confirm any dialog, and verify it is gone"),
         "Open the edited item, tap the destructive delete/remove action, confirm any dialog, then verify the edited value is gone or a deleted/removed success message is shown.",
         vec![
-            check(CheckKind::ActionPerformed(ActionRole::Destructive)),
             any_of(CheckKind::TypedValueGone(edited.clone()), "gone"),
             any_of(CheckKind::SuccessText, "gone"),
             any_of(CheckKind::SearchEmpty, "gone"),
@@ -492,8 +528,7 @@ fn broad_feature_tasks(start: usize, known_features: &[String]) -> Vec<HarnessTa
                 "Navigate to this known feature/screen using memory labels, exercise one safe action if present, and verify the screen responds without an error. Avoid destructive actions.",
                 vec![
                     any_of(CheckKind::ScreenChanged, "responded"),
-                    any_of(CheckKind::ActionPerformed(ActionRole::Tab), "responded"),
-                    any_of(CheckKind::ActionPerformed(ActionRole::Item), "responded"),
+                    any_of(CheckKind::AssertionPassed, "responded"),
                     any_of(CheckKind::ModelDoneWithEvidence, "responded"),
                     check(CheckKind::NoErrorText),
                 ], 1, false, &["visible", "opened", "shown", "responded", "verified"]);
@@ -511,7 +546,7 @@ fn broad_feature_tasks(start: usize, known_features: &[String]) -> Vec<HarnessTa
             "Visit primary tabs/menu areas one at a time, verify each screen changes or responds, and return toward the main screen. Avoid destructive actions.",
             vec![
                 any_of(CheckKind::ScreenChanged, "responded"),
-                any_of(CheckKind::ActionPerformed(ActionRole::Tab), "responded"),
+                any_of(CheckKind::AssertionPassed, "responded"),
                 any_of(CheckKind::ModelDoneWithEvidence, "responded"),
                 check(CheckKind::NoErrorText),
             ], 1, false, &["visited", "visible", "opened", "shown", "responded"]),
@@ -535,8 +570,8 @@ fn generic_task_for(index: usize, part: &str, value: &str) -> HarnessTask {
     if has_any(&n, &["toggle", "switch", "enable", "disable", "turn on", "turn off"]) {
         return task(index, part, "Change the named toggle/switch once and verify the state or screen responds.",
             vec![
-                any_of(CheckKind::ActionPerformed(ActionRole::Toggle), "responded"),
-                any_of(CheckKind::ScreenChanged, "responded"),
+                any_of(CheckKind::StateChanged, "responded"),
+                any_of(CheckKind::AssertionPassed, "responded"),
                 any_of(CheckKind::ModelDoneWithEvidence, "responded"),
                 check(CheckKind::NoErrorText),
             ], 1, false, &["enabled", "disabled", "on", "off", "changed", "visible"]);
@@ -544,8 +579,8 @@ fn generic_task_for(index: usize, part: &str, value: &str) -> HarnessTask {
     if has_any(&n, &["login", "log in", "sign in", "signin", "sign up", "register"]) {
         return task(index, part, "Fill the form fields with the provided or plausible test values, tap the primary submit button, and verify the next screen or a clear validation message.",
             vec![
-                check(CheckKind::ActionPerformed(ActionRole::PrimarySubmit)),
-                any_of(CheckKind::ScreenChanged, "result"),
+                any_of(CheckKind::AuthenticatedMarker, "result"),
+                any_of(CheckKind::SuccessText, "result"),
                 any_of(CheckKind::ModelDoneWithEvidence, "result"),
                 check(CheckKind::NoErrorText),
             ], 1, true, &["signed", "logged", "visible", "welcome", "home", "dashboard", "validation"]);
@@ -553,8 +588,7 @@ fn generic_task_for(index: usize, part: &str, value: &str) -> HarnessTask {
     if has_any(&n, &["search", "find", "filter"]) {
         return task(index, part, "Use search/filter with the test value or the named query and verify matching results or an empty state.",
             vec![
-                check(CheckKind::ActionPerformed(ActionRole::Search)),
-                any_of(CheckKind::TextVisible(value.into()), "searched"),
+                any_of(CheckKind::SearchOutcome(value.into()), "searched"),
                 any_of(CheckKind::SearchEmpty, "searched"),
                 any_of(CheckKind::ModelDoneWithEvidence, "searched"),
                 check(CheckKind::NoErrorText),
@@ -563,7 +597,6 @@ fn generic_task_for(index: usize, part: &str, value: &str) -> HarnessTask {
     if has_any(&n, &["delete", "remove"]) {
         return task(index, part, "Use the destructive action for the named item, confirm any dialog, and verify it is gone or a success message is shown.",
             vec![
-                check(CheckKind::ActionPerformed(ActionRole::Destructive)),
                 any_of(CheckKind::SuccessText, "gone"),
                 any_of(CheckKind::SearchEmpty, "gone"),
                 any_of(CheckKind::ModelDoneWithEvidence, "gone"),
@@ -575,7 +608,6 @@ fn generic_task_for(index: usize, part: &str, value: &str) -> HarnessTask {
             vec![
                 check(CheckKind::TypedValueVisible(value.into())),
                 check(CheckKind::ScreenTemplateNot("form".into())),
-                check(CheckKind::ActionPerformed(ActionRole::PrimarySubmit)),
                 check(CheckKind::NoErrorText),
             ], 1, true, &["created", "saved", "added", "visible"]);
         t.inputs = vec![("test_value".into(), value.into())];
@@ -676,10 +708,14 @@ impl Harness {
     pub fn active_task(&self) -> Option<&HarnessTask> { self.tasks.get(self.active) }
     pub fn all_passed(&self) -> bool { !self.tasks.is_empty() && self.tasks.iter().all(|t| t.status == TaskStatus::Passed) }
     pub fn checklist_text(&self) -> String {
+        // One concise line per task: console/panel summary, not a dump.
+        // Full check detail lives in panel_json / report JSON.
         self.tasks.iter().enumerate().map(|(i, t)| {
-            format!("{} {}/{} {} [{}] steps {}/{} checks: {}", t.status.mark(), i + 1, self.tasks.len(),
-                t.title, t.status.as_str(), t.steps_used, t.max_steps,
-                t.check_lines().join("; "))
+            let pending = t.pending_checks();
+            format!("{} {}/{} {} [{}] steps {}/{} pending={}",
+                t.status.mark(), i + 1, self.tasks.len(), t.title, t.status.as_str(),
+                t.steps_used, t.max_steps,
+                if pending.is_empty() { "none".into() } else { pending.join(", ") })
         }).collect::<Vec<_>>().join("\n")
     }
     /// Compact structured checklist for the serve sidebar: task rows with
@@ -700,10 +736,16 @@ impl Harness {
     }
     pub fn panel_text(&self) -> String {
         let mut out = format!("Harness goal: {}\n{}", self.goal, self.checklist_text());
+        if let Some(entry) = self.ledger.last() {
+            if !entry.events.is_empty() {
+                out.push_str(&format!("\nLast events: {}", entry.events.join("; ")));
+            }
+        }
         if !self.ledger.is_empty() {
             out.push_str("\nLedger last steps:");
-            for entry in self.ledger.iter().rev().take(5).rev() {
-                out.push_str(&format!("\n{}", entry.line()));
+            for entry in self.ledger.iter().rev().take(3).rev() {
+                let line = entry.line();
+                out.push_str(&format!("\n{}", line.chars().take(260).collect::<String>()));
             }
         }
         out
@@ -760,6 +802,8 @@ impl Harness {
         let baseline_template = self.baseline_template.clone();
         let baseline_count = self.baseline_count;
         let assertion_passes = self.assertion_passes;
+        let pending_before = self.pending.as_ref().map(|p| (p.before.kind, p.before.template.clone(), p.before.fingerprint.clone(), p.typed.clone()));
+        let transient_norm = normalize_words(&obs.transient_text);
         let Some(task) = self.tasks.get_mut(self.active) else { return results };
         for check in task.success_checks.iter_mut() {
             if check.passed { continue; }
@@ -767,9 +811,14 @@ impl Harness {
                 CheckKind::TextVisible(v) => (obs.contains(v), format!("text {v:?} visible on {}", obs.kind.as_str())),
                 CheckKind::TextGone(v) => (!obs.contains(v), format!("text {v:?} absent on {}", obs.kind.as_str())),
                 CheckKind::TypedValueVisible(v) => {
+                    // Outcome proof: the exact typed value is visible
+                    // outside an input/editor/form context. No submit-role
+                    // classification is required; a mislabelled button
+                    // cannot block a visibly created/updated item. While
+                    // the form is unchanged this stays false.
                     let typed = typed_all.iter().any(|x| normalize_words(x).contains(&normalize_words(v)));
                     (typed && obs.contains(v) && obs.kind != ScreenKind::Form,
-                     format!("typed {v:?} visible off-form screen={}", obs.kind.as_str()))
+                     format!("value_visible_outside_input typed {v:?} visible screen={} template={}", obs.kind.as_str(), obs.template))
                 }
                 CheckKind::TypedValueGone(v) => (!obs.contains(v), format!("typed {v:?} absent screen={}", obs.kind.as_str())),
                 CheckKind::ScreenChanged => {
@@ -789,11 +838,12 @@ impl Harness {
                     let error = has_any(&obs.normalized, &["error", "failed", "failure", "invalid", "is required", "please enter", "could not", "cannot", "went wrong", "try again"]);
                     // A validation hint on a form is feedback, not a task
                     // failure by itself; it only blocks passing while shown
-                    // with a required/invalid message.
-                    let blocking = has_any(&obs.normalized, &["is required", "invalid", "could not", "went wrong"]);
+                    // with a required/invalid message, final or transient.
+                    let blocking = has_any(&obs.normalized, &["is required", "invalid", "could not", "went wrong"])
+                        || has_any(&transient_norm, &["is required", "invalid", "could not", "went wrong", "error", "failed"]);
                     (!blocking, if error { "error/validation text present".into() } else { "no error text".into() })
                 }
-                CheckKind::ActionPerformed(role) => (roles.contains(role), format!("roles_done={:?}", roles.iter().map(|r| r.as_str()).collect::<Vec<_>>())),
+                CheckKind::ActionPerformed(role) => (true, format!("demoted role hint only, not proof: role={} roles_hint={:?}", role.as_str(), roles.iter().map(|r| r.as_str()).collect::<Vec<_>>())),
                 CheckKind::CountIncreased => {
                     match (baseline_count, obs.count) {
                         (Some(base), Some(now)) => (now > base, format!("count {base} -> {now}")),
@@ -807,13 +857,49 @@ impl Harness {
                     }
                 }
                 CheckKind::DetailVisible(v) => {
-                    let item = roles.contains(&ActionRole::Item) || roles.contains(&ActionRole::Search);
-                    (obs.contains(v) && (obs.kind == ScreenKind::Detail || item),
-                     format!("{v:?} visible screen={} item_or_search={item}", obs.kind.as_str()))
+                    // Outcome: value visible on a detail screen, or on a
+                    // non-list/non-form screen reached by a transition
+                    // from the list/search state. Still being on the list
+                    // does not pass read.
+                    let transitioned = pending_before.as_ref().is_some_and(|(kind, template, _, _)| {
+                        matches!(kind, ScreenKind::List | ScreenKind::SearchEmpty) && *template != obs.template
+                    });
+                    let detail_like = obs.kind == ScreenKind::Detail
+                        || (transitioned && !matches!(obs.kind, ScreenKind::List | ScreenKind::Form | ScreenKind::SearchEmpty));
+                    (obs.contains(v) && detail_like,
+                     format!("detail outcome {v:?} visible screen={} transitioned={transitioned}", obs.kind.as_str()))
                 }
                 CheckKind::SuccessText => {
-                    let ok = has_any(&obs.normalized, &["deleted", "removed", "created", "saved", "added", "updated", "success", "successful", "done", "completed"]);
-                    (ok, "success text visible".into())
+                    // Final or transient (storyboard/OCR intermediate)
+                    // success wording counts: a toast that already
+                    // disappeared is still outcome evidence.
+                    let words = ["deleted", "removed", "created", "saved", "added", "updated", "success", "successful", "done", "completed"];
+                    let final_ok = has_any(&obs.normalized, &words);
+                    let transient_ok = has_any(&transient_norm, &words);
+                    (final_ok || transient_ok,
+                     if transient_ok && !final_ok { format!("transient success text {:?}", obs.transient_text.chars().take(120).collect::<String>()) }
+                     else { "success text visible".into() })
+                }
+                CheckKind::AuthenticatedMarker => {
+                    let marker = has_any(&obs.normalized, &["welcome", "dashboard", "home", "profile", "account", "logout", "log out", "sign out", "my account"]);
+                    let login_form = obs.kind == ScreenKind::Form && has_phrase(&obs.normalized, "password");
+                    (marker && !login_form && obs.kind != ScreenKind::Form,
+                     format!("authenticated marker screen={} login_form={login_form}", obs.kind.as_str()))
+                }
+                CheckKind::StateChanged => {
+                    // Outcome after an action: fingerprint moved and a
+                    // state word/count is observable. Navigation alone
+                    // (no pending action) cannot pass a toggle.
+                    let acted = pending_before.as_ref().is_some_and(|(_, _, fp, _)| *fp != obs.fingerprint);
+                    let state_word = has_any(&obs.normalized, &["on", "off", "enabled", "disabled", "checked", "unchecked", "yes", "no", "active", "inactive"]);
+                    (acted && (state_word || obs.count != baseline_count),
+                     format!("state outcome acted={acted} state_word={state_word} screen={}", obs.kind.as_str()))
+                }
+                CheckKind::SearchOutcome(v) => {
+                    let acted = pending_before.is_some();
+                    let empty = obs.kind == ScreenKind::SearchEmpty;
+                    (acted && (obs.contains(v) || empty),
+                     format!("search outcome acted={acted} value_visible={} empty={empty} screen={}", obs.contains(v), obs.kind.as_str()))
                 }
                 CheckKind::SearchEmpty => (obs.kind == ScreenKind::SearchEmpty, "search-empty screen".into()),
                 CheckKind::ModelDoneWithEvidence => (false, "waiting for model done with evidence or deterministic checks".into()),
@@ -826,6 +912,48 @@ impl Harness {
             let _ = baseline_template;
         }
         results
+    }
+    /// Generic host events from before/after observations plus storyboard
+    /// transient evidence. No app vocabulary: template/dialog/loading/
+    /// error/value visibility and text appear/disappear only.
+    fn derive_events(&self, before: Option<&Observation>, obs: &Observation) -> Vec<String> {
+        let mut events: Vec<String> = obs.events.clone();
+        let push = |event: String, events: &mut Vec<String>| {
+            if !events.iter().any(|e| e == &event) { events.push(event); }
+        };
+        if let Some(before) = before {
+            if before.template != obs.template {
+                push(format!("template_changed {}({}) -> {}({})", before.kind.as_str(), before.template, obs.kind.as_str(), obs.template), &mut events);
+            }
+            let diff = text_diff_summary(&before.normalized, &obs.normalized);
+            if diff != "text unchanged" {
+                if diff.contains("added=") { push(format!("text_appeared {}", diff.chars().take(160).collect::<String>()), &mut events); }
+                if diff.contains("removed=") { push(format!("text_disappeared {}", diff.chars().take(160).collect::<String>()), &mut events); }
+            }
+            if before.kind != ScreenKind::Dialog && obs.kind == ScreenKind::Dialog { push("dialog_opened".into(), &mut events); }
+            if before.kind == ScreenKind::Dialog && obs.kind != ScreenKind::Dialog { push("dialog_closed".into(), &mut events); }
+            let loading = |o: &Observation| has_any(&o.normalized, &["loading", "please wait", "fetching", "syncing", "refreshing", "connecting", "initializing", "preparing", "just a moment"]);
+            if !loading(before) && loading(obs) { push("loading_started".into(), &mut events); }
+            if loading(before) && !loading(obs) { push("loading_finished".into(), &mut events); }
+            if before.fingerprint == obs.fingerprint && obs.transient_text.trim().is_empty() {
+                push("no_change".into(), &mut events);
+            }
+        }
+        if !obs.transient_text.trim().is_empty() {
+            push(format!("transient_text {:?}", obs.transient_text.chars().take(160).collect::<String>()), &mut events);
+        }
+        if has_any(&obs.normalized, &["error", "failed", "invalid", "could not", "went wrong"])
+            || has_any(&normalize_words(&obs.transient_text), &["error", "failed", "invalid", "could not", "went wrong"]) {
+            push("error_text".into(), &mut events);
+        }
+        for value in self.target_values() {
+            if obs.contains(&value) && obs.kind != ScreenKind::Form
+                && self.typed_all.iter().any(|x| normalize_words(x).contains(&normalize_words(&value))) {
+                push(format!("value_visible_outside_input {value:?} screen={}", obs.kind.as_str()), &mut events);
+            }
+        }
+        events.truncate(12);
+        events
     }
     /// Observe a stable capture. Finalizes the pending ledger entry, runs
     /// deterministic checks for the active task only, and advances the
@@ -852,7 +980,7 @@ impl Harness {
                 self.roles_done.retain(|r| *r != ActionRole::PrimarySubmit);
                 if let Some(task) = self.tasks.get_mut(self.active) {
                     for check in task.success_checks.iter_mut() {
-                        if matches!(check.kind, CheckKind::TypedValueVisible(_) | CheckKind::ActionPerformed(ActionRole::PrimarySubmit)) {
+                        if matches!(check.kind, CheckKind::TypedValueVisible(_)) {
                             check.passed = false;
                             check.evidence.clear();
                         }
@@ -869,9 +997,14 @@ impl Harness {
                     && self.typed_all.iter().any(|x| normalize_words(x).contains(&normalize_words(v))));
                 if target_visible && !self.roles_done.contains(&ActionRole::PrimarySubmit) {
                     self.roles_done.push(ActionRole::PrimarySubmit);
-                    outcome.notes.push(format!("inferred primary_submit from form -> {} transition with typed value visible", obs.kind.as_str()));
+                    outcome.notes.push(format!("outcome transition form -> {} with typed value visible outside input (role hint only, not proof)", obs.kind.as_str()));
                 }
             }
+        }
+        let before_obs = self.pending.as_ref().map(|p| p.before.clone()).or_else(|| self.last_observation.clone());
+        let events = self.derive_events(before_obs.as_ref(), &obs);
+        if !events.is_empty() {
+            outcome.notes.push(format!("events: {}", events.join("; ")));
         }
         outcome.check_results = self.evaluate_checks(&obs);
         for result in &outcome.check_results { self.add_evidence(result); }
@@ -881,8 +1014,9 @@ impl Harness {
             let diff = text_diff_summary(&pending.before.normalized, &obs.normalized);
             let mut evidence_added = outcome.check_results.clone();
             evidence_added.extend(outcome.notes.clone());
+            let meaningful_event = events.iter().any(|e| e != "no_change");
             let progress = if satisfied { "passed" }
-                else if !evidence_added.is_empty() || pending.before.fingerprint != obs.fingerprint { "progress" }
+                else if !outcome.check_results.is_empty() || meaningful_event || pending.before.fingerprint != obs.fingerprint { "progress" }
                 else { "no_progress" };
             let entry = LedgerEntry {
                 step: pending.step, task_id: pending.task_id.clone(),
@@ -890,7 +1024,7 @@ impl Harness {
                 after_fingerprint: obs.fingerprint.clone(), after_template: obs.template.clone(),
                 action: pending.action.clone(), labels: pending.labels.clone(), typed: pending.typed.clone(),
                 roles: pending.roles.iter().map(|r| r.as_str().to_string()).collect(),
-                diff, evidence_added, check_results: outcome.check_results.clone(), progress: progress.into(),
+                diff, evidence_added, check_results: outcome.check_results.clone(), events: events.clone(), progress: progress.into(),
             };
             self.last_action_result = format!("step {} {} -> {} progress={} diff={}", entry.step, entry.before_template, entry.after_template, entry.progress, entry.diff);
             self.ledger.push(entry.clone());
@@ -898,10 +1032,15 @@ impl Harness {
         }
         self.last_observation = Some(obs);
         if satisfied {
-            let evidence = format!("checker: task {}/{} {} checks satisfied [{}]",
+            // Checker before budget: final outcome evidence passes even
+            // when steps_used already exceeded max_steps (budget grace).
+            let (steps_used, max_steps) = self.active_task().map(|t| (t.steps_used, t.max_steps)).unwrap_or((0, 0));
+            outcome.budget_grace = steps_used > max_steps;
+            let evidence = format!("checker: task {}/{} {} outcome checks satisfied [{}]{}",
                 self.active + 1, self.tasks.len(),
                 self.active_task().map(|t| t.title.clone()).unwrap_or_default(),
-                self.active_task().map(|t| t.check_lines().join("; ")).unwrap_or_default());
+                self.active_task().map(|t| t.check_lines().join("; ")).unwrap_or_default(),
+                if outcome.budget_grace { format!("; budget grace: outcome evidence at steps {steps_used}/{max_steps}, checker ran before budget block") } else { String::new() });
             outcome.passed_evidence = Some(self.pass_active(&evidence));
         }
         outcome
@@ -962,8 +1101,11 @@ impl Harness {
             action_role(&tap.label, obs.kind, tap.y, height, tap.after_typing, target_visible)
         }).collect();
         let typed_target = self.typed_all.iter().any(|v| targets.iter().any(|t| normalize_words(v).contains(&normalize_words(t))));
-        if roles.contains(&ActionRole::Entry) && typed_target && self.roles_done.contains(&ActionRole::PrimarySubmit) {
-            return Some("blocked repeated entry/add tap: test value already typed and primary submit already performed; verify the result instead of creating another item".into());
+        let value_off_form = self.last_observation.as_ref().is_some_and(|o| {
+            o.kind != ScreenKind::Form && targets.iter().any(|t| o.contains(t))
+        });
+        if roles.contains(&ActionRole::Entry) && typed_target && (self.roles_done.contains(&ActionRole::PrimarySubmit) || value_off_form) {
+            return Some("blocked repeated entry/add tap: test value already typed and visible off-form or submit hint seen; verify the outcome instead of creating another item".into());
         }
         if self.roles_done.contains(&ActionRole::Destructive)
             && (roles.contains(&ActionRole::Search) || evidence.typed.iter().any(|v| targets.iter().any(|t| normalize_words(v).contains(&normalize_words(t)))))
@@ -1009,21 +1151,27 @@ impl Harness {
         Ok(self.pass_active(&format!("model done with evidence: {summary}")))
     }
     pub fn context_packet(&self, screen_summary: &str) -> String {
+        // Compact packet: checklist summary, active task detail, last few
+        // ledger entries and storyboard events. No raw harness dump; the
+        // full structured state lives in panel/report JSON.
         let active = self.active_task();
         let previous: Vec<String> = self.tasks.iter().enumerate()
             .filter(|(_, t)| t.status == TaskStatus::Passed)
-            .map(|(i, t)| format!("  {}. {} PASSED evidence: {}", i + 1, t.title,
-                if t.evidence.is_empty() { "checked".into() } else { t.evidence.join("; ") }))
+            .map(|(i, t)| format!("  {}. {} PASSED: {}", i + 1, t.title,
+                t.evidence.last().map(|e| e.chars().take(180).collect::<String>()).unwrap_or_else(|| "checked".into())))
             .collect();
         let done_in_task: Vec<String> = self.ledger.iter()
             .filter(|e| Some(e.task_id.as_str()) == active.map(|t| t.id.as_str()))
-            .map(|e| e.line()).collect();
+            .rev().take(6).collect::<Vec<_>>().into_iter().rev()
+            .map(|e| e.line().chars().take(280).collect::<String>()).collect();
+        let last_events: Vec<String> = self.ledger.last().map(|e| e.events.clone())
+            .unwrap_or_else(|| self.last_observation.as_ref().map(|o| o.events.clone()).unwrap_or_default());
         let mut out = format!("GOAL: {}\nTASK CHECKLIST:\n{}\n", self.goal, self.checklist_text());
         if let Some(task) = active {
             out.push_str(&format!(
-                "ACTIVE TASK {}/{} [{}]: {}\nINSTRUCTIONS: {}\nINPUTS: {:?}\nPRECONDITIONS: {:?}\nCHECKS:\n{}\nPENDING CHECKS: {:?}\nFORBIDDEN REPEATS: {:?}\n",
+                "ACTIVE TASK {}/{} [{}]: {}\nINSTRUCTIONS: {}\nINPUTS: {:?}\nCHECKS:\n{}\nPENDING CHECKS: {:?}\nFORBIDDEN REPEATS: {:?}\n",
                 self.active + 1, self.tasks.len(), task.status.as_str(), task.title, task.instructions,
-                task.inputs, task.preconditions,
+                task.inputs,
                 task.check_lines().iter().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n"),
                 task.pending_checks(), task.forbidden_repeats));
             if self.unsaved_back {
@@ -1031,13 +1179,14 @@ impl Harness {
             }
         }
         out.push_str(&format!(
-            "PREVIOUS PASSED TASKS:\n{}\nDONE IN ACTIVE TASK (ledger):\n{}\nTYPED VALUES: {:?}\nROLES DONE: {:?}\nLAST ACTION RESULT: {}\nKNOWN SCREEN MEMORY: {}\nCURRENT SCREEN: {}\nNEXT ACTION: choose exactly one JSON tool call for the active task only. Do not work on later tasks. Do not repeat completed substeps.\n",
+            "PREVIOUS PASSED TASKS:\n{}\nDONE IN ACTIVE TASK (last ledger entries):\n{}\nSTORYBOARD EVENTS: {}\nTYPED VALUES: {:?}\nROLES HINT (not proof): {:?}\nLAST ACTION RESULT: {}\nKNOWN SCREEN MEMORY: {}\nCURRENT SCREEN: {}\nNEXT ACTION: choose exactly one JSON tool call for the active task only. Coordinates are final-frame original pixels; a storyboard image, when attached, is evidence only - never tap storyboard coordinates. Do not work on later tasks. Do not repeat completed substeps.\n",
             if previous.is_empty() { "  none".into() } else { previous.join("\n") },
             if done_in_task.is_empty() { "  none yet".into() } else { done_in_task.join("\n") },
+            if last_events.is_empty() { "none".into() } else { last_events.join("; ") },
             self.typed_all,
             self.roles_done.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
-            self.last_action_result,
-            if self.known_screen.is_empty() { "none".into() } else { self.known_screen.clone() },
+            self.last_action_result.chars().take(300).collect::<String>(),
+            if self.known_screen.is_empty() { "none".into() } else { self.known_screen.chars().take(400).collect::<String>() },
             screen_summary));
         out
     }
@@ -1058,7 +1207,7 @@ impl Harness {
                 t.max_steps, t.steps_used, evidence)
         }).collect::<Vec<_>>().join(",");
         let ledger = self.ledger.iter().map(|e| format!(
-            "{{\"step\":{},\"task_id\":{},\"before_fingerprint\":{},\"before_template\":{},\"after_fingerprint\":{},\"after_template\":{},\"action\":{},\"labels\":[{}],\"typed\":[{}],\"roles\":[{}],\"diff\":{},\"evidence_added\":[{}],\"check_results\":[{}],\"progress\":{}}}",
+            "{{\"step\":{},\"task_id\":{},\"before_fingerprint\":{},\"before_template\":{},\"after_fingerprint\":{},\"after_template\":{},\"action\":{},\"labels\":[{}],\"typed\":[{}],\"roles_hint\":[{}],\"diff\":{},\"events\":[{}],\"evidence_added\":[{}],\"check_results\":[{}],\"progress\":{}}}",
             e.step, crate::ai_http::json_string(&e.task_id), crate::ai_http::json_string(&e.before_fingerprint),
             crate::ai_http::json_string(&e.before_template), crate::ai_http::json_string(&e.after_fingerprint),
             crate::ai_http::json_string(&e.after_template), crate::ai_http::json_string(&e.action),
@@ -1066,6 +1215,7 @@ impl Harness {
             e.typed.iter().map(|x| crate::ai_http::json_string(x)).collect::<Vec<_>>().join(","),
             e.roles.iter().map(|x| crate::ai_http::json_string(x)).collect::<Vec<_>>().join(","),
             crate::ai_http::json_string(&e.diff),
+            e.events.iter().map(|x| crate::ai_http::json_string(x)).collect::<Vec<_>>().join(","),
             e.evidence_added.iter().map(|x| crate::ai_http::json_string(x)).collect::<Vec<_>>().join(","),
             e.check_results.iter().map(|x| crate::ai_http::json_string(x)).collect::<Vec<_>>().join(","),
             crate::ai_http::json_string(&e.progress))).collect::<Vec<_>>().join(",");
@@ -1123,9 +1273,9 @@ impl Harness {
         }
         out.push_str(&format!("ledger={}\n", self.ledger.len()));
         for (i, e) in self.ledger.iter().enumerate() {
-            out.push_str(&format!("ledger.{i}.step={}\nledger.{i}.task_id={}\nledger.{i}.before_fp={}\nledger.{i}.before_tpl={}\nledger.{i}.after_fp={}\nledger.{i}.after_tpl={}\nledger.{i}.action={}\nledger.{i}.labels={}\nledger.{i}.typed={}\nledger.{i}.roles={}\nledger.{i}.diff={}\nledger.{i}.evidence={}\nledger.{i}.checks={}\nledger.{i}.progress={}\n",
+            out.push_str(&format!("ledger.{i}.step={}\nledger.{i}.task_id={}\nledger.{i}.before_fp={}\nledger.{i}.before_tpl={}\nledger.{i}.after_fp={}\nledger.{i}.after_tpl={}\nledger.{i}.action={}\nledger.{i}.labels={}\nledger.{i}.typed={}\nledger.{i}.roles={}\nledger.{i}.diff={}\nledger.{i}.events={}\nledger.{i}.evidence={}\nledger.{i}.checks={}\nledger.{i}.progress={}\n",
                 e.step, hex(&e.task_id), e.before_fingerprint, e.before_template, e.after_fingerprint, e.after_template,
-                hex(&e.action), hex_list(&e.labels), hex_list(&e.typed), hex_list(&e.roles), hex(&e.diff),
+                hex(&e.action), hex_list(&e.labels), hex_list(&e.typed), hex_list(&e.roles), hex(&e.diff), hex_list(&e.events),
                 hex_list(&e.evidence_added), hex_list(&e.check_results), e.progress));
         }
         if let Some(p) = &self.pending {
@@ -1186,6 +1336,7 @@ impl Harness {
                 typed: unhex_list(&get(&format!("ledger.{i}.typed")).unwrap_or_default()),
                 roles: unhex_list(&get(&format!("ledger.{i}.roles")).unwrap_or_default()),
                 diff: unhex(&get(&format!("ledger.{i}.diff")).unwrap_or_default()),
+                events: unhex_list(&get(&format!("ledger.{i}.events")).unwrap_or_default()),
                 evidence_added: unhex_list(&get(&format!("ledger.{i}.evidence")).unwrap_or_default()),
                 check_results: unhex_list(&get(&format!("ledger.{i}.checks")).unwrap_or_default()),
                 progress: get(&format!("ledger.{i}.progress")).unwrap_or_default(),
@@ -1308,7 +1459,8 @@ mod tests {
     fn settings_toggle_and_login_form_templates() {
         let tasks = plan_goal("Open Settings then toggle notifications", "TinyTest-ABC12", &[]);
         assert_eq!(tasks.len(), 2);
-        assert!(tasks[1].success_checks.iter().any(|c| c.kind == CheckKind::ActionPerformed(ActionRole::Toggle)));
+        assert!(tasks[1].success_checks.iter().any(|c| c.kind == CheckKind::StateChanged));
+        assert!(!tasks[1].success_checks.iter().any(|c| matches!(c.kind, CheckKind::ActionPerformed(_))));
         let mut h = Harness::new("goal", "TinyTest-ABC12", tasks);
         h.mark_passed_external("opened Settings");
         let before = obs("Settings Notifications Off", "s1");
@@ -1322,7 +1474,8 @@ mod tests {
         }
         let login = plan_goal("Login with test account", "TinyTest-ABC12", &[]);
         assert!(login[0].requires_type);
-        assert!(login[0].success_checks.iter().any(|c| c.kind == CheckKind::ActionPerformed(ActionRole::PrimarySubmit)));
+        assert!(login[0].success_checks.iter().any(|c| c.kind == CheckKind::AuthenticatedMarker));
+        assert!(!login[0].success_checks.iter().any(|c| matches!(c.kind, CheckKind::ActionPerformed(_))));
     }
 
     #[test]
@@ -1346,7 +1499,7 @@ mod tests {
         h.mark_passed_external("opened");
         let screen = obs("Notes Search Add Shopping", "same");
         h.observe(screen.clone());
-        for (step, expected) in [(1, "progress"), (2, "no_progress"), (3, "no_progress")] {
+        for (step, expected) in [(1, "no_progress"), (2, "no_progress"), (3, "no_progress")] {
             h.record_action(step, "tap search", &tap("Search", 360., 200.), &screen, 1280.);
             let out = h.observe(screen.clone());
             assert_eq!(out.ledger.unwrap().progress, expected);
@@ -1380,5 +1533,106 @@ mod tests {
         assert_eq!(obs("Search query No matching results", "d").kind, ScreenKind::SearchEmpty);
         let tree = "0\t0\t0\t720\t100\tec--\tandroid.widget.EditText\tTitle\n1\t0\t120\t720\t220\tec--\tandroid.widget.EditText\tBody\n2\t0\t1100\t720\t1200\tec--\tandroid.widget.Button\tSave";
         assert_eq!(Observation::new("Title Body Save", tree, "e").kind, ScreenKind::Form);
+    }
+    #[test]
+    fn planner_never_requires_action_performed() {
+        for goal in [
+            "Open Notes and test the CRUD operations",
+            "Open Shop and test all features",
+            "toggle notifications", "login with test account",
+            "search for TinyTest-ABC12", "delete the item", "create a new note",
+        ] {
+            for task in plan_goal(goal, "TinyTest-ABC12", &["Home".into()]) {
+                assert!(!task.success_checks.iter().any(|c| matches!(c.kind, CheckKind::ActionPerformed(_))),
+                    "goal {goal:?} task {:?} must be outcome-checked", task.title);
+            }
+        }
+    }
+
+    #[test]
+    fn create_passes_on_outcome_with_budget_grace_no_submit_role() {
+        // Exact live regression, generic wording: item visibly created,
+        // value off-form, template changed, no error, but the submit tap
+        // label was misclassified and steps already exceeded the budget.
+        let tasks = plan_goal("Open Notes and test the CRUD operations", "TinyTest-NCANA", &[]);
+        let mut h = Harness::new("goal", "TinyTest-NCANA", tasks);
+        h.mark_passed_external("opened");
+        h.tasks[h.active].steps_used = 16;
+        h.tasks[h.active].max_steps = 16;
+        let form = obs("New item Title TinyTest-NCANA Create item", "form1");
+        let evidence = ActionEvidence {
+            signature: "batch:create".into(), kind: "batch".into(),
+            typed: vec!["TinyTest-NCANA".into()],
+            taps: vec![TapEvidence { x: 360., y: 1252., label: "~ CREATE ITEM".into(), after_typing: false }],
+            back_pressed: false, back_after_typing: false,
+        };
+        h.record_action(17, "batch fill and tap", &evidence, &form, 1280.);
+        assert_eq!(h.tasks[h.active].steps_used, 17);
+        let list = obs("Items Search New TinyTest-NCANA Other item", "list1");
+        let out = h.observe(list);
+        assert!(out.passed_evidence.is_some(), "outcome passes without action_performed(primary_submit)");
+        assert!(out.budget_grace, "checker before budget: grace logged");
+        assert!(out.passed_evidence.unwrap().contains("budget grace"));
+        assert_eq!(h.active, 2, "read task next");
+        let entry = out.ledger.unwrap();
+        assert!(entry.events.iter().any(|e| e.contains("value_visible_outside_input")), "{:?}", entry.events);
+    }
+
+    #[test]
+    fn back_closing_unsaved_editor_does_not_pass() {
+        let tasks = plan_goal("Open Notes and test CRUD", "TinyTest-BACK1", &[]);
+        let mut h = Harness::new("goal", "TinyTest-BACK1", tasks);
+        h.mark_passed_external("opened");
+        let form = obs("New note Title TinyTest-BACK1 Save", "bf");
+        let mut evidence = batch_typed("TinyTest-BACK1", "Save");
+        evidence.back_pressed = true;
+        evidence.back_after_typing = true;
+        evidence.taps.clear();
+        h.record_action(1, "type then back", &evidence, &form, 1280.);
+        // Destination list without the value: unsaved, must not pass.
+        let out = h.observe(obs("Notes Search Add Shopping", "bl"));
+        assert!(out.passed_evidence.is_none());
+        assert!(h.typed_all.is_empty(), "typed evidence discarded");
+        // Even if a same-named value is visible now, stale typed evidence
+        // was discarded, so it cannot fake a pass.
+        let out = h.observe(obs("Notes Search Add TinyTest-BACK1", "bl2"));
+        assert!(out.passed_evidence.is_none());
+    }
+
+    #[test]
+    fn transient_success_text_satisfies_delete() {
+        let tasks = plan_goal("delete the item", "TinyTest-DEL1", &[]);
+        let mut h = Harness::new("goal", "TinyTest-DEL1", tasks);
+        let detail = obs("TinyTest-DEL1 Details Edit Delete", "d1");
+        h.observe(detail.clone());
+        h.record_action(1, "tap delete", &tap("Delete", 360., 1100.), &detail, 1280.);
+        // Final frame still shows the query text; only the transient
+        // banner (storyboard OCR) proves deletion.
+        let fin = obs("Items Search TinyTest-DEL1", "d2")
+            .with_transient("Deleted TinyTest-DEL1".into(), vec!["transient_region t=+400ms".into()]);
+        let out = h.observe(fin);
+        assert!(out.passed_evidence.is_some(), "transient success evidence passes delete");
+        assert!(out.ledger.unwrap().events.iter().any(|e| e.contains("transient_text")));
+    }
+
+    #[test]
+    fn login_search_toggle_outcomes() {
+        // Login: authenticated marker, no submit role.
+        let mut h = Harness::new("goal", "TinyTest-ABC12", plan_goal("login with test account", "TinyTest-ABC12", &[]));
+        let form = obs("Login Username Password Sign in", "l1");
+        h.observe(form.clone());
+        h.record_action(1, "batch login", &batch_typed("tester@example.com", "Sign in"), &form, 1280.);
+        assert!(h.observe(obs("Welcome Dashboard Profile Logout", "l2")).passed_evidence.is_some());
+        // Search: outcome after action, empty state also passes.
+        let mut h = Harness::new("goal", "TinyTest-ABC12", plan_goal("search for TinyTest-ABC12", "TinyTest-ABC12", &[]));
+        let list = obs("Notes Search Add Shopping", "s1");
+        h.observe(list.clone());
+        assert!(h.observe(obs("Notes Search Add TinyTest-ABC12", "s2")).passed_evidence.is_none(),
+            "value visible before any search action does not pass");
+        h.record_action(1, "type query", &ActionEvidence {
+            signature: "type:query".into(), kind: "type".into(), typed: vec!["TinyTest-ABC12".into()],
+            taps: vec![], back_pressed: false, back_after_typing: false,
+        }, &list, 1280.);
+        assert!(h.observe(obs("Notes Search TinyTest-ABC12 No matching results", "s3")).passed_evidence.is_some());
     }
 }
