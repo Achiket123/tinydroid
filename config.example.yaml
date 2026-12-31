@@ -85,9 +85,12 @@ ocr:
 storyboard:
   enabled: true
   max_crops: 4
-  max_dim: 960
-  quality: 40
-  max_kb: 24
+  # Readable human artifact budget. The model-sent copy is compacted to
+  # at most 1024px / 32KB, and duplicate full-screen panels are deduped
+  # (BEFORE + FINAL only for plain navigation).
+  max_dim: 1600
+  quality: 55
+  max_kb: 64
   send: auto
 
 # Deterministic graph exploration (explore command, no LLM key needed):

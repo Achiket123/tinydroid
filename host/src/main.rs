@@ -263,7 +263,7 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
                    otherwise final frame or no image when unchanged; never: artifact only
   --ai-storyboard-max-crops N / --ai-storyboard-max-dim N /
   --ai-storyboard-quality N / --ai-storyboard-max-bytes N
-                   storyboard budget (defaults 4 / 960 / 40 / 24576)
+                   storyboard budget (defaults 4 / 1600 / 55 / 65536; artifact readable, model copy compacted to <=1024px/32KB)
   --app FILE       install an APK for this run (repeatable); APKs in storage/data/app stay.
                    An archive (.xapk .apks .apkm .zip) is installed for good, a folder with base.apk and its parts is used where it is
   --net            let apps use the network of this computer
@@ -361,7 +361,7 @@ fn main() {
     if std::env::var("TINYDROID_HEAP").is_ok() { prof::begin(); }
     #[cfg(feature = "trace")]
     if std::env::var_os("TINYDROID_USED").is_some() { tinydroid_core::dex::used::ON.store(true, std::sync::atomic::Ordering::Relaxed); }
-    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 40, ai_timeout: 600, ai_llm_timeout_secs: 60, ai_llm_retries: 3, ai_llm_max_tokens: 2048, ai_reasoning_effort: None, ai_llm_verbose: false, ai_settle_secs: 4, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_memory: None, ai_screenshot_dir: "ai-screenshots".into(), ai_resume: false, ai_api_key_env: "TINYDROID_AI_KEY".into(), ai_min_interval_secs: 12, ai_unlimited_tokens: false, ai_screenshot_max_dim: 480, ai_screenshot_quality: 35, ai_screenshot_max_bytes: 12 * 1024, ai_watcher_enabled: true, ai_watcher_fps: 5, ai_watcher_threshold_pct: 1.0, ai_watcher_stable_ms: 700, ai_watcher_max_wait_ms: 8000, ai_ocr_mode: ai_ocr::OcrMode::Auto, ai_ocr_command: "tesseract".into(), ai_ocr_language: "eng".into(), ai_ocr_timeout_ms: 5000, ai_storyboard_enabled: true, ai_storyboard_max_crops: 4, ai_storyboard_max_dim: 960, ai_storyboard_quality: 40, ai_storyboard_max_bytes: 24 * 1024, ai_storyboard_send: "auto".into(), ai_launch_timeout_secs: 30, explore: ai_explore::ExploreSettings::default(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
+    let mut o = Opt { link: None, speaks: None, console: false, #[cfg(windows)] window: true, #[cfg(windows)] from: 0, #[cfg(windows)] died: None, #[cfg(windows)] rose: None, nopack: false, program: false, adb: None, afds: None, serve: None, fds: None, proxy: None, apk: String::new(), apps: vec![], open: None, age: 0., share: String::new(), script: "wait 3000; shot /tmp/shot.png; mem".into(), ai_endpoint: "http://127.0.0.1:11434/v1/chat/completions".into(), ai_model: "local".into(), ai_max_steps: 40, ai_timeout: 600, ai_llm_timeout_secs: 60, ai_llm_retries: 3, ai_llm_max_tokens: 2048, ai_reasoning_effort: None, ai_llm_verbose: false, ai_settle_secs: 4, ai_save: None, ai_replay: None, ai_vision: false, ai_consent_screenshots: false, ai_package: None, ai_report: None, ai_memory: None, ai_screenshot_dir: "ai-screenshots".into(), ai_resume: false, ai_api_key_env: "TINYDROID_AI_KEY".into(), ai_min_interval_secs: 12, ai_unlimited_tokens: false, ai_screenshot_max_dim: 480, ai_screenshot_quality: 35, ai_screenshot_max_bytes: 12 * 1024, ai_watcher_enabled: true, ai_watcher_fps: 5, ai_watcher_threshold_pct: 1.0, ai_watcher_stable_ms: 700, ai_watcher_max_wait_ms: 8000, ai_ocr_mode: ai_ocr::OcrMode::Auto, ai_ocr_command: "tesseract".into(), ai_ocr_language: "eng".into(), ai_ocr_timeout_ms: 5000, ai_storyboard_enabled: true, ai_storyboard_max_crops: 4, ai_storyboard_max_dim: 1600, ai_storyboard_quality: 55, ai_storyboard_max_bytes: 64 * 1024, ai_storyboard_send: "auto".into(), ai_launch_timeout_secs: 30, explore: ai_explore::ExploreSettings::default(), cfg: Config::default(), trace: 0, sys: String::new(), data: String::new(), dex: String::new(), quiet: 4, stats: false };
     let a: Vec<String> = std::env::args().skip(1).collect();
     // config.yaml first, CLI flags override it below.
     let explicit_config = a.windows(2).find(|w| w[0] == "--config" || w[0] == "--ai-config").map(|w| w[1].clone());
@@ -511,9 +511,9 @@ fn main() {
             "--ai-storyboard" => { o.ai_storyboard_enabled = true; i -= 1; }
             "--no-ai-storyboard" => { o.ai_storyboard_enabled = false; i -= 1; }
             "--ai-storyboard-max-crops" => o.ai_storyboard_max_crops = v.parse().unwrap_or(4).clamp(0, 8),
-            "--ai-storyboard-max-dim" => o.ai_storyboard_max_dim = v.parse().unwrap_or(960).clamp(320, 4096),
-            "--ai-storyboard-quality" => o.ai_storyboard_quality = v.parse().unwrap_or(40).clamp(5, 95),
-            "--ai-storyboard-max-bytes" => o.ai_storyboard_max_bytes = v.parse().unwrap_or(24 * 1024).max(2048),
+            "--ai-storyboard-max-dim" => o.ai_storyboard_max_dim = v.parse().unwrap_or(1600).clamp(320, 4096),
+            "--ai-storyboard-quality" => o.ai_storyboard_quality = v.parse().unwrap_or(55).clamp(5, 95),
+            "--ai-storyboard-max-bytes" => o.ai_storyboard_max_bytes = v.parse().unwrap_or(64 * 1024).max(2048),
             "--ai-storyboard-send" | "--ai-storyboard-send-policy" => o.ai_storyboard_send = match v.to_ascii_lowercase().as_str() { "always" | "never" => v.to_ascii_lowercase(), _ => "auto".into() },
             "--explore-max-depth" | "--ai-explore-max-depth" => o.explore.max_depth = v.parse().unwrap_or(4),
             "--explore-max-nodes" | "--ai-explore-max-nodes" => o.explore.max_nodes = v.parse().unwrap_or(30),

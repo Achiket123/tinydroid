@@ -1394,7 +1394,7 @@ fn capture_screenshot_timeout(m: &mut Machine, settle: &mut impl FnMut(&mut Mach
                         Some(prev) => frame_diff_pct(prev, &sig) >= config.watcher_threshold_pct.max(0.5),
                     };
                     if keep {
-                        let (tw, th) = scaled_dimensions(w as usize, h as usize, 540);
+                        let (tw, th) = scaled_dimensions(w as usize, h as usize, 720);
                         let thumb = downscale(&p, w as usize, h as usize, tw, th);
                         storyboard_frames.push(ai_storyboard::Frame::new(
                             started.elapsed().as_millis() as u64, thumb, tw, th, w as usize, h as usize));
@@ -2188,7 +2188,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 // (max 3) so a disappeared toast/banner becomes checker
                 // evidence without an extra LLM image by default.
                 if config.storyboard_enabled {
-                    let (fw, fh) = scaled_dimensions(captured.width, captured.height, 540);
+                    let (fw, fh) = scaled_dimensions(captured.width, captured.height, 720);
                     let final_thumb = downscale(&captured.clean_pixels, captured.width, captured.height, fw, fh);
                     let final_frame = ai_storyboard::Frame::new(captured.capture_ms, final_thumb, fw, fh, captured.width, captured.height);
                     if let Some(board) = ai_storyboard::build(previous_storyboard_frame.as_ref(), &captured.storyboard_frames, &final_frame, config.storyboard_max_crops, config.storyboard_max_dim) {
@@ -2219,17 +2219,23 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                                 storyboard_events.push(format!("transient_text {:?}", transient_text.chars().take(160).collect::<String>()));
                             }
                         }
+                        // Human artifact stays readable at the configured
+                        // budget; the model-sent copy is compacted further
+                        // so readability does not silently raise token cost.
                         let (bw, bh, board_jpeg) = encode_sized(&board.pixels, board.width, board.height, config.storyboard_max_dim, config.storyboard_quality, config.storyboard_max_bytes);
+                        let model_max_dim = config.storyboard_max_dim.min(1024);
+                        let model_max_bytes = (config.storyboard_max_bytes / 2).clamp(8 * 1024, 32 * 1024);
+                        let (mw, mh, model_jpeg) = encode_sized(&board.pixels, board.width, board.height, model_max_dim, config.storyboard_quality.min(45), model_max_bytes);
                         let artifact = format!("step-{step:03}-storyboard.jpg");
                         let saved = match &screenshot_run_dir {
                             Some(dir) => ai_file::write_bytes_nonfatal("AI storyboard", &dir.join(&artifact), &board_jpeg).saved,
                             None => false,
                         };
                         let full_estimate = board.sampled_frames * captured.jpeg.len().max(1);
-                        let saved_pct = if full_estimate > 0 { 100.0 * (1.0 - board_jpeg.len() as f64 / full_estimate as f64) } else { 0.0 };
-                        eprintln!("AI storyboard: artifact={artifact} saved={saved} {}x{} jpeg_bytes={} crops={} sampled_frames={} transient={} events={:?} saved_vs_full_frames~{:.0}% (full~{} bytes)", bw, bh, board_jpeg.len(), board.crops.len(), board.sampled_frames, storyboard_transient, storyboard_events, saved_pct, full_estimate);
-                        push_event(&controls, "storyboard", &format!("{artifact} {bw}x{bh} {} bytes crops={} transient={} events={}", board_jpeg.len(), board.crops.len(), storyboard_transient, storyboard_events.join("; ")));
-                        storyboard_image = Some((ai_http::b64(&board_jpeg), bw, bh, board_jpeg.len()));
+                        let saved_pct = if full_estimate > 0 { 100.0 * (1.0 - model_jpeg.len() as f64 / full_estimate as f64) } else { 0.0 };
+                        eprintln!("AI storyboard: artifact={artifact} saved={saved} artifact={}x{} artifact_bytes={} model={}x{} model_bytes={} layout={:?} panels={:?} panel_sizes={:?} crops={} deduped={} dedupe_reasons={:?} sampled_frames={} transient={} est_pixels={} est_tokens~{} events={:?} saved_vs_full_frames~{:.0}% (full~{} bytes)", bw, bh, board_jpeg.len(), mw, mh, model_jpeg.len(), board.layout, board.panel_labels, board.panel_sizes, board.crops.len(), board.deduped, board.dedupe_reasons, board.sampled_frames, storyboard_transient, mw * mh, (mw * mh).div_ceil(1024), storyboard_events, saved_pct, full_estimate);
+                        push_event(&controls, "storyboard", &format!("{artifact} {bw}x{bh} {} bytes layout={} panels={:?} deduped={} crops={} transient={} events={}", board_jpeg.len(), board.layout, board.panel_labels, board.deduped, board.crops.len(), storyboard_transient, storyboard_events.join("; ")));
+                        storyboard_image = Some((ai_http::b64(&model_jpeg), mw, mh, model_jpeg.len()));
                     } else {
                         eprintln!("AI storyboard: no changed regions; no storyboard artifact this step");
                     }
@@ -2380,7 +2386,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
         };
         eprintln!("AI image policy: image={image_kind} reason={image_reason:?} bytes={image_bytes} dimensions={image_dims} storyboard_events={:?}", storyboard_events);
         if image_kind.contains("storyboard") {
-            packet_screen.push_str(&format!("\nStoryboard image attached (before + changed crops with +ms labels + final; orange border = transient region). Evidence only: do not tap storyboard coordinates; reply coordinates are final-frame original {width}x{height} pixels. Events: {}", storyboard_events.join("; ")));
+            packet_screen.push_str(&format!("\nStoryboard image attached (BEFORE panel + zoomed changed/transient crops with relative +ms labels + FINAL panel; orange border = transient region; duplicate full screens are deduped). Evidence only: do not tap storyboard coordinates; reply coordinates are final-frame original {width}x{height} pixels. Events: {}", storyboard_events.join("; ")));
         } else if !storyboard_events.is_empty() {
             packet_screen.push_str(&format!("\nStoryboard events (artifact saved, image not sent): {}", storyboard_events.join("; ")));
         }
