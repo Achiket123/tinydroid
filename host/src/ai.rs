@@ -1,10 +1,11 @@
-use crate::ai_agent::{ActionEvidence, AppEdgeMemory, AppScreenMemory, Assertion, Memory, Report as AgentReport, StepRecord, TapEvidence, hash_text, unique_record_name};
+use crate::ai_agent::{ActionEvidence, AppEdgeMemory, AppScreenMemory, Assertion, Memory, Report as AgentReport, StepRecord, TextPacketRecord, TapEvidence, hash_text, unique_record_name};
 use crate::ai_harness::{ActionRole, Harness, Observation, ScreenKind as HarnessScreenKind, TaskStatus, action_role, plan_goal};
 use crate::ai_explore::{self, EdgeRecord, EdgeStatus, ExploreSettings, Graph, NodeRecord, Safety, StopReason};
 use crate::ai_file;
 use crate::ai_http;
 use crate::ai_ocr::{self, OcrError, OcrMode, OcrResult};
 use crate::ai_storyboard;
+use crate::ai_text_packet::{self, TextPacketMode};
 use tinydroid_core::machine::Machine;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -72,6 +73,13 @@ pub struct Config {
     pub storyboard_quality: i32,
     pub storyboard_max_bytes: usize,
     pub storyboard_send: String,
+    /// OCR/tree/diff text packet. Preview (default) is shadow output only:
+    /// saved/logged/panel, model input unchanged. On appends it to the
+    /// context packet experimentally; off disables it.
+    pub text_packet_mode: TextPacketMode,
+    pub text_packet_max_elements: usize,
+    pub text_packet_max_chars: usize,
+    pub text_packet_log: bool,
     /// True when this process is the re-exec after an app Open: resume
     /// step/task from the state file instead of restarting at step 1.
     pub resume: bool,
@@ -368,6 +376,16 @@ pub fn set_status(controls: &Controls, text: &str) { *controls.status.lock().unw
 pub fn status(controls: &Controls) -> String { controls.status.lock().unwrap().clone() }
 /// Live panel events: "thinking ..." / "tool ..." lines drained by serve.rs.
 pub fn push_event(controls: &Controls, kind: &str, text: &str) {
+    // The text packet is multiline by design; preserve it exactly for the
+    // sidebar/copy button instead of flattening it like a status line.
+    if kind == "text-packet" {
+        let packet: String = text.chars().take(16_000).collect();
+        if packet.trim().is_empty() { return; }
+        let mut events = controls.events.lock().unwrap();
+        events.push(format!("text-packet {packet}"));
+        let excess = events.len().saturating_sub(50); if excess > 0 { events.drain(..excess); }
+        return;
+    }
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let cap = if kind == "harness-json" { 16000 } else if matches!(kind, "harness" | "tasks" | "control" | "goal") { 4000 } else { 600 };
     let flat: String = flat.chars().take(cap).collect();
@@ -394,6 +412,60 @@ pub fn push_harness(controls: &Controls, harness: &Harness) {
     push_event(controls, "tasks", &harness.checklist_text());
 }
 pub fn shared_controls() -> &'static Controls { SHARED_CONTROLS.get_or_init(Controls::default) }
+
+/// Preview/off must not alter model context. Only experimental `on`
+/// appends the packet, and even then the image policy is untouched.
+fn append_text_packet_context(context: String, mode: TextPacketMode, packet: Option<&str>) -> String {
+    match (mode, packet) {
+        (TextPacketMode::On, Some(packet)) if !packet.trim().is_empty() => format!(
+            "{context}\n\nOCR/tree/diff text packet (experimental text_packet=on; element ids E1.. are this step only, coordinates are original pixels):\n{packet}"),
+        _ => context,
+    }
+}
+
+struct EmittedTextPacket { text: String, snapshot: ai_text_packet::Snapshot }
+
+/// Generate/save/log/panel/report one OCR/tree/diff packet. Preview and on
+/// behave identically here; the caller decides whether model context sees
+/// it (preview: never). Off returns None and writes nothing.
+fn emit_text_packet(mode: TextPacketMode, log: bool, controls: &Controls,
+    screenshot_run_dir: Option<&std::path::Path>, input: ai_text_packet::PacketInput,
+    report: &mut AgentReport) -> Option<EmittedTextPacket> {
+    if !mode.enabled() { return None; }
+    let step = input.step;
+    let packet = ai_text_packet::build(&input);
+    let artifact_name = format!("step-{step:03}-ocr-tree-diff.txt");
+    let (artifact, saved) = match screenshot_run_dir {
+        Some(dir) => {
+            let path = dir.join(&artifact_name);
+            let saved = ai_file::write_text_nonfatal("AI text packet", &path, &packet.text).saved;
+            (path.display().to_string(), saved)
+        }
+        None => (artifact_name.clone(), false),
+    };
+    if log {
+        eprintln!("BEGIN OCR TREE DIFF PREVIEW step {step} mode={} preview_only={}", mode.as_str(), mode == TextPacketMode::Preview);
+        eprintln!("{}", packet.text);
+        eprintln!("END OCR TREE DIFF PREVIEW step {step} artifact={artifact} saved={saved} chars={} est_tokens~{} elements={} diff_lines={}",
+            packet.chars, packet.est_tokens, packet.elements, packet.diff_lines);
+    } else {
+        eprintln!("AI text packet: step={step} mode={} preview_only={} artifact={artifact} saved={saved} chars={} est_tokens~{} elements={} diff_lines={} (full packet in sidebar Text Packet tab / artifact file)",
+            mode.as_str(), mode == TextPacketMode::Preview, packet.chars, packet.est_tokens, packet.elements, packet.diff_lines);
+    }
+    let payload = format!(
+        "{{\"step\":{},\"mode\":{},\"preview_only\":{},\"artifact\":{},\"saved\":{},\"chars\":{},\"est_tokens\":{},\"elements\":{},\"diff_lines\":{},\"packet\":{}}}",
+        step, ai_http::json_string(mode.as_str()), mode == TextPacketMode::Preview,
+        ai_http::json_string(&artifact), saved, packet.chars, packet.est_tokens,
+        packet.elements, packet.diff_lines, ai_http::json_string(&packet.text));
+    push_event(controls, "text-packet", &payload);
+    report.text_packets.push(TextPacketRecord {
+        step, mode: mode.as_str().into(), preview_only: mode == TextPacketMode::Preview,
+        artifact, saved, chars: packet.chars, est_tokens: packet.est_tokens,
+        elements: packet.elements, diff_lines: packet.diff_lines,
+        packet: packet.text.chars().take(8000).collect(),
+    });
+    Some(EmittedTextPacket { text: packet.text, snapshot: packet.snapshot })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
@@ -1868,8 +1940,9 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
     }
     let start = Instant::now() - Duration::from_millis(resumed.as_ref().map(|st| st.elapsed_ms).unwrap_or(0));
     let timeout = Duration::from_secs(config.timeout_secs.clamp(30, 1800));
-    eprintln!("AI run: goal={goal:?} model={} endpoint={} vision={} max_steps={} timeout={}s llm_budget={}s/{}attempts llm_max_tokens={} reasoning_effort={} settle={}s pacing={} screenshot<={}px/q{}/{}KB watcher={} ocr={}({},{}) storyboard={} key={} ({})", config.model, config.endpoint, config.vision, config.max_steps, timeout.as_secs(), config.llm_timeout_secs, config.llm_retries, config.llm_max_tokens, config.reasoning_effort.as_deref().unwrap_or("unset"), config.settle_secs, if config.unlimited_tokens { "off (unlimited tokens)".to_string() } else { format!("{}s", min_llm_interval(config).as_secs()) }, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes / 1024, if config.watcher_enabled { format!("{}fps/threshold{:.2}%/stable{}ms/max{}ms", config.watcher_fps, config.watcher_threshold_pct, config.watcher_stable_ms, config.watcher_max_wait_ms) } else { "off".into() }, config.ocr_mode.as_str(), config.ocr_command, config.ocr_language,
+    eprintln!("AI run: goal={goal:?} model={} endpoint={} vision={} max_steps={} timeout={}s llm_budget={}s/{}attempts llm_max_tokens={} reasoning_effort={} settle={}s pacing={} screenshot<={}px/q{}/{}KB watcher={} ocr={}({},{}) storyboard={} text_packet={}(log={} max_elements={} max_chars={}) key={} ({})", config.model, config.endpoint, config.vision, config.max_steps, timeout.as_secs(), config.llm_timeout_secs, config.llm_retries, config.llm_max_tokens, config.reasoning_effort.as_deref().unwrap_or("unset"), config.settle_secs, if config.unlimited_tokens { "off (unlimited tokens)".to_string() } else { format!("{}s", min_llm_interval(config).as_secs()) }, config.screenshot_max_dim, config.screenshot_quality, config.screenshot_max_bytes / 1024, if config.watcher_enabled { format!("{}fps/threshold{:.2}%/stable{}ms/max{}ms", config.watcher_fps, config.watcher_threshold_pct, config.watcher_stable_ms, config.watcher_max_wait_ms) } else { "off".into() }, config.ocr_mode.as_str(), config.ocr_command, config.ocr_language,
         if config.storyboard_enabled { format!("on(max_crops={} max_dim={} q{} max_kb={} send={})", config.storyboard_max_crops, config.storyboard_max_dim, config.storyboard_quality, config.storyboard_max_bytes / 1024, config.storyboard_send) } else { "off".into() },
+        config.text_packet_mode.as_str(), config.text_packet_log, config.text_packet_max_elements, config.text_packet_max_chars,
         if api_key.is_some() { "present" } else { "missing" }, config.api_key_env);
     // Generic sequential harness (TARGET-4): host owns task state,
     // evidence, checks and ledger; the model only chooses the next action
@@ -1913,7 +1986,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
         for (i, task) in harness.tasks.iter().enumerate() { memory.record("task", &format!("{}/{} {} preconditions={:?} checks={}", i + 1, tasks.len(), task.title, task.preconditions, task.check_lines().join("; "))); }
     }
     set_status(&controls, &format!("planned {} task(s): {}{}", tasks.len(), tasks.join(" -> "), if resumed.is_some() { format!(" (resumed at task {}/{})", task_idx + 1, tasks.len()) } else { String::new() }));
-    let mut agent_report = AgentReport { goal: goal.into(), tasks: tasks.clone(), passed: false, summary: String::new(), steps: vec![], assertions: harness.tasks.iter().enumerate().filter(|(_, t)| t.status == TaskStatus::Passed).map(|(i, t)| (format!("task {}/{} {}: {}", i + 1, tasks.len(), t.title, t.evidence.join("; ")), true)).collect(), harness: harness.to_json() };
+    let mut agent_report = AgentReport { goal: goal.into(), tasks: tasks.clone(), passed: false, summary: String::new(), steps: vec![], assertions: harness.tasks.iter().enumerate().filter(|(_, t)| t.status == TaskStatus::Passed).map(|(i, t)| (format!("task {}/{} {}: {}", i + 1, tasks.len(), t.title, t.evidence.join("; ")), true)).collect(), harness: harness.to_json(), text_packets: Vec::new() };
     // Fresh context packet every LLM step: system + packet + screenshot.
     // No long chat history for the model to forget or contradict.
     let mut history: Vec<ai_http::Message> = vec![
@@ -1944,6 +2017,13 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
     let mut terminal_answers = None;
     let mut deterministic_open_attempted = resumed.as_ref().is_some_and(|st| st.deterministic_open_attempted);
     let mut previous_storyboard_frame: Option<ai_storyboard::Frame> = None;
+    let mut previous_text_snapshot: Option<ai_text_packet::Snapshot> = None;
+    let mut previous_text_packet_at: Option<Instant> = None;
+    if config.text_packet_mode == TextPacketMode::Preview {
+        eprintln!("AI text packet: preview/shadow mode - OCR/tree/diff packet is saved, logged and shown in the sidebar Text Packet tab; model input is unchanged");
+    } else if config.text_packet_mode == TextPacketMode::On {
+        eprintln!("AI text packet: on (experimental) - packet is appended to the context packet; image policy is unchanged");
+    }
     macro_rules! save_state {
         ($next_step:expr) => {{
             let mut state = ResumeState::new(hash_text(goal), $next_step, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, start.elapsed().as_millis() as u64, last_sent.as_ref(), ocr_warned);
@@ -2279,6 +2359,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 }
             }
         }
+        let mut final_checker_evidence: Option<String> = None;
         loop {
             let outcome = harness.observe(observation.clone());
             for note in &outcome.notes {
@@ -2294,6 +2375,12 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             }
             push_harness(&controls, &harness);
             match outcome.passed_evidence {
+                Some(evidence) if harness.all_passed() => {
+                    // Emit this step's text packet before the PASS return.
+                    eprintln!("AI harness checker: {evidence} -> all tasks passed");
+                    final_checker_evidence = Some(evidence);
+                    break;
+                }
                 Some(evidence) => {
                     eprintln!("AI harness checker: {evidence} -> task {}/{} passed, sequential gate advances without LLM done", task_idx + 1, tasks.len());
                     push_event(&controls, "thinking", &format!("Harness checker: {evidence} -> task passed, advancing"));
@@ -2303,6 +2390,93 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             }
         }
         eprintln!("AI harness: active task {}/{} {} screen={} template={} pending_checks={:?}", task_idx + 1, tasks.len(), tasks[task_idx], observation.kind.as_str(), observation.template, harness.active_task().map(|t| t.pending_checks()).unwrap_or_default());
+        // OCR/tree/diff text packet (preview/shadow by default): generated
+        // every captured step so the output can be inspected in console,
+        // sidebar and step-XXX-ocr-tree-diff.txt. Preview does not change
+        // model context or image policy; only experimental on appends it.
+        let mut current_text_packet: Option<String> = None;
+        if config.text_packet_mode.enabled() {
+            let stuck_for_packet = harness.blocked_repeats > 0
+                || harness.ledger.last().is_some_and(|e| e.progress == "no_progress");
+            let (packet_image_kind, packet_image_reason) = decide_image_policy(
+                &config.storyboard_send, config.vision, storyboard_image.is_some(),
+                storyboard_transient, stuck_for_packet, storyboard_ambiguous,
+                screen_unchanged && text_sufficient && storyboard_image.is_none());
+            let pending_checks = harness.active_task().map(|t| t.pending_checks()).unwrap_or_default();
+            let mut values: Vec<String> = Vec::new();
+            let mut push_value = |v: &str, values: &mut Vec<String>| {
+                let v = v.trim().to_string();
+                if v.len() >= 3 && !values.contains(&v) { values.push(v); }
+            };
+            push_value(&harness.test_value.clone(), &mut values);
+            push_value(&format!("{} Edited", harness.test_value), &mut values);
+            if let Some(task) = harness.active_task() {
+                for (_, value) in task.inputs.clone() { push_value(&value, &mut values); }
+            }
+            for value in harness.typed_all.clone() { push_value(&value, &mut values); }
+            values.truncate(4);
+            let needs_submit_hint = harness.active_task().is_some_and(|t| t.pending_checks().iter().any(|c| c.contains("typed_value_visible")));
+            let next_hint = if final_checker_evidence.is_some() {
+                "none (all tasks passed)".to_string()
+            } else if observation.normalized.contains("required") || observation.normalized.contains("invalid") {
+                "fix the validation/error text, then submit once".to_string()
+            } else if needs_submit_hint && !harness.typed_all.is_empty() && observation.kind == HarnessScreenKind::Form {
+                match deterministic_save_selector(&tree, current_ocr.as_ref(), height) {
+                    Some((x, y, label)) => format!("deterministic primary submit {label:?} at {x},{y}; checker verifies next capture"),
+                    None => "tap the lower-screen primary submit button once; do not retype".to_string(),
+                }
+            } else if let Some(label) = open_app_label(&tasks[task_idx]) {
+                match deterministic_open_selector(&tree, current_ocr.as_ref(), &label) {
+                    Some((x, y, why)) => format!("deterministic launcher selector for {label:?} at {x},{y} ({why})"),
+                    None => format!("open {label:?} from the launcher"),
+                }
+            } else if pending_checks.iter().any(|c| c.contains("typed_value_visible")) && matches!(observation.kind, HarnessScreenKind::List | HarnessScreenKind::Detail | HarnessScreenKind::SearchEmpty) {
+                format!("search for {:?} or scroll the list; do not create it again", harness.test_value)
+            } else if pending_checks.iter().any(|c| c.contains("typed_value_gone") || c.contains("text_gone") || c.contains("search_empty")) {
+                format!("verify {:?} is gone (search exact value / empty state); do not repeat delete", harness.test_value)
+            } else if observation.kind == HarnessScreenKind::Form && harness.typed_all.is_empty() {
+                "fill the active task inputs in one batch, then tap primary submit".to_string()
+            } else { "none".to_string() };
+            let (outcome, outcome_reason) = if let Some(evidence) = &final_checker_evidence {
+                ("proven".to_string(), evidence.clone())
+            } else if pending_checks.is_empty() {
+                ("proven".to_string(), "no pending outcome checks".to_string())
+            } else {
+                ("not_proven".to_string(), format!("pending {:?}; last result: {}", pending_checks, harness.last_action_result))
+            };
+            let input = ai_text_packet::PacketInput {
+                step,
+                kind: observation.kind.as_str().to_string(),
+                template: observation.template.clone(),
+                width, height,
+                fingerprint: current_fingerprint.clone(),
+                tree: tree.clone(),
+                ocr: current_ocr.clone(),
+                ocr_unavailable: current_ocr.is_none() && tree_fp.sparse(),
+                previous: previous_text_snapshot.clone(),
+                dt_ms: previous_text_packet_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0),
+                transient_text: transient_text.clone(),
+                events: storyboard_events.clone(),
+                active_task: tasks[task_idx].clone(),
+                pending_checks,
+                outcome, outcome_reason, next_hint,
+                image_policy: packet_image_kind.to_string(),
+                image_reason: packet_image_reason.to_string(),
+                values,
+                mode: config.text_packet_mode,
+                max_elements: config.text_packet_max_elements,
+                max_chars: config.text_packet_max_chars,
+            };
+            if let Some(emitted) = emit_text_packet(config.text_packet_mode, config.text_packet_log,
+                &controls, screenshot_run_dir.as_deref(), input, &mut agent_report) {
+                previous_text_snapshot = Some(emitted.snapshot);
+                previous_text_packet_at = Some(Instant::now());
+                current_text_packet = Some(emitted.text);
+            }
+        }
+        if let Some(evidence) = final_checker_evidence.take() {
+            complete_verified_task!(evidence, step);
+        }
         // Per-task step budget: fail clearly instead of looping forever.
         if harness.active_task().is_some_and(|t| t.steps_used > t.max_steps) {
             let summary = format!("AI harness task {}/{} blocked_unverifiable: outcome checker ran before budget block and evidence is still missing after steps {}/{}: {}; pending outcome checks {:?}; last events {:?}", task_idx + 1, tasks.len(), harness.active_task().map(|t| t.steps_used).unwrap_or(0), harness.active_task().map(|t| t.max_steps).unwrap_or(0), tasks[task_idx], harness.active_task().map(|t| t.pending_checks()).unwrap_or_default(), storyboard_events);
@@ -2390,7 +2564,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
         } else if !storyboard_events.is_empty() {
             packet_screen.push_str(&format!("\nStoryboard events (artifact saved, image not sent): {}", storyboard_events.join("; ")));
         }
-        let packet = harness.context_packet(&packet_screen);
+        let packet = append_text_packet_context(harness.context_packet(&packet_screen), config.text_packet_mode, current_text_packet.as_deref());
         eprintln!("AI harness context: step {step} task {}/{} packet_chars={} previous_passed={} ledger_entries={} pending_checks={:?}", task_idx + 1, tasks.len(), packet.len(), harness.tasks.iter().filter(|t| t.status == TaskStatus::Passed).count(), harness.ledger.len(), harness.active_task().map(|t| t.pending_checks()).unwrap_or_default());
         history.truncate(1);
         match image_kind {
@@ -4451,5 +4625,52 @@ mod tests {
         assert_eq!(decide_image_policy("always", true, true, false, false, false, true).0, "storyboard");
         assert_eq!(decide_image_policy("always", true, false, false, false, false, false).0, "final");
         assert_eq!(decide_image_policy("auto", false, true, true, true, true, false).0, "none");
+    }
+
+    #[test]
+    fn text_packet_preview_does_not_alter_context_on_appends_off_no_artifact() {
+        let context = "GOAL\nACTIVE TASK\nSCREEN".to_string();
+        let packet = "SCREEN template=list\nE1 button \"+ NEW\"";
+        // Preview (default) and off: model context byte-identical.
+        assert_eq!(append_text_packet_context(context.clone(), TextPacketMode::Preview, Some(packet)), context);
+        assert_eq!(append_text_packet_context(context.clone(), TextPacketMode::Off, Some(packet)), context);
+        // On: appended, existing context preserved first.
+        let on = append_text_packet_context(context.clone(), TextPacketMode::On, Some(packet));
+        assert!(on.starts_with(&context) && on.contains(packet) && on.contains("experimental"));
+        // Image policy has no text-packet input: preview cannot change it.
+        assert_eq!(decide_image_policy("auto", true, false, false, false, false, false).0, "final");
+
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tinydroid-text-packet-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = |mode| ai_text_packet::PacketInput {
+            step: 3, kind: "list".into(), template: "tpl".into(), width: 720, height: 1280,
+            fingerprint: "0123456789abcdef".into(),
+            tree: "0\t560\t70\t690\t130\tec---\tButton\t+ NEW".into(),
+            active_task: "Create item".into(), outcome: "not_proven".into(),
+            image_policy: "final".into(), image_reason: "final stable frame only".into(),
+            mode, max_elements: 24, max_chars: 6000, ..Default::default()
+        };
+        // Off: no artifact, no panel event, no report record.
+        let controls = Controls::default();
+        let mut report = AgentReport::default();
+        assert!(emit_text_packet(TextPacketMode::Off, true, &controls, Some(&dir), input(TextPacketMode::Off), &mut report).is_none());
+        assert!(!dir.join("step-003-ocr-tree-diff.txt").exists());
+        assert!(drain_events(&controls).is_empty());
+        assert!(report.text_packets.is_empty());
+        // Preview: artifact + multiline panel event + report metadata.
+        let emitted = emit_text_packet(TextPacketMode::Preview, false, &controls, Some(&dir), input(TextPacketMode::Preview), &mut report)
+            .expect("preview packet");
+        assert!(emitted.text.contains("preview_only=true"));
+        let saved = std::fs::read_to_string(dir.join("step-003-ocr-tree-diff.txt")).unwrap();
+        assert_eq!(saved, emitted.text);
+        let events = drain_events(&controls);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].starts_with("text-packet {\"step\":3"));
+        assert!(events[0].contains("\\nE1 button"), "packet newlines must survive JSON event: {}", events[0]);
+        assert_eq!(report.text_packets.len(), 1);
+        assert!(report.text_packets[0].preview_only && report.text_packets[0].saved);
+        assert!(report.to_json().contains("\"text_packet_latest\""));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

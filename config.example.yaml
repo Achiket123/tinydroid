@@ -93,6 +93,23 @@ storyboard:
   max_kb: 64
   send: auto
 
+# OCR/tree/diff text packet: a compact synthetic element view of each
+# captured ai step (E1/E2 buttons/inputs/items with bounds/centers,
+# text diff vs the previous screen, transient/error text, checker state,
+# image policy, estimated tokens).
+# mode: preview (default) is shadow output only: it is printed between
+# BEGIN/END OCR TREE DIFF PREVIEW markers, shown in the sidebar Text
+# Packet tab, saved as step-XXX-ocr-tree-diff.txt beside screenshots and
+# included in the agent report, but model input is UNCHANGED. Review the
+# real output first. on appends the packet to the context packet
+# (experimental; image policy unchanged). off disables it.
+# An existing config.yaml without this section defaults to preview.
+text_packet:
+  mode: preview
+  max_elements: 24
+  max_chars: 6000
+  log: true
+
 # Deterministic graph exploration (explore command, no LLM key needed):
 #   .\tinydroid.exe --serve 8080 --net --ai-package com.example.contacts_manager explore "Contacts manager"
 # Screen = node, button = edge (view tree + OCR boxes). Safe mode records

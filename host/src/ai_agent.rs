@@ -59,13 +59,17 @@ pub fn unique_record_name(seed: u128) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct StepRecord { pub step: usize, pub task: String, pub screen_hash: String, pub tree_empty: bool, pub action: String }
 #[derive(Clone, Debug, Default)]
-pub struct Report { pub goal: String, pub tasks: Vec<String>, pub passed: bool, pub summary: String, pub steps: Vec<StepRecord>, pub assertions: Vec<(String, bool)>, pub harness: String }
+pub struct TextPacketRecord { pub step: usize, pub mode: String, pub preview_only: bool, pub artifact: String, pub saved: bool, pub chars: usize, pub est_tokens: usize, pub elements: usize, pub diff_lines: usize, pub packet: String }
+#[derive(Clone, Debug, Default)]
+pub struct Report { pub goal: String, pub tasks: Vec<String>, pub passed: bool, pub summary: String, pub steps: Vec<StepRecord>, pub assertions: Vec<(String, bool)>, pub harness: String, pub text_packets: Vec<TextPacketRecord> }
 impl Report {
     pub fn to_json(&self) -> String {
         let steps = self.steps.iter().map(|s| format!("{{\"step\":{},\"task\":{},\"screen\":{},\"tree_empty\":{},\"action\":{}}}", s.step, crate::ai_http::json_string(&s.task), crate::ai_http::json_string(&s.screen_hash), s.tree_empty, crate::ai_http::json_string(&s.action))).collect::<Vec<_>>().join(",");
         let asserts = self.assertions.iter().map(|(a, ok)| format!("{{\"assertion\":{},\"passed\":{}}}", crate::ai_http::json_string(a), ok)).collect::<Vec<_>>().join(",");
         let tasks = self.tasks.iter().map(|t| crate::ai_http::json_string(t)).collect::<Vec<_>>().join(",");
-        format!("{{\"goal\":{},\"tasks\":[{}],\"passed\":{},\"summary\":{},\"steps\":[{}],\"assertions\":[{}],\"harness\":{}}}", crate::ai_http::json_string(&self.goal), tasks, self.passed, crate::ai_http::json_string(&self.summary), steps, asserts, if self.harness.is_empty() { "null".into() } else { self.harness.clone() })
+        let packets = self.text_packets.iter().map(|p| format!("{{\"step\":{},\"mode\":{},\"preview_only\":{},\"artifact\":{},\"saved\":{},\"chars\":{},\"est_tokens\":{},\"elements\":{},\"diff_lines\":{},\"packet\":{}}}", p.step, crate::ai_http::json_string(&p.mode), p.preview_only, crate::ai_http::json_string(&p.artifact), p.saved, p.chars, p.est_tokens, p.elements, p.diff_lines, crate::ai_http::json_string(&p.packet.chars().take(8000).collect::<String>()))).collect::<Vec<_>>().join(",");
+        let latest = self.text_packets.last().map(|p| format!("{{\"step\":{},\"mode\":{},\"preview_only\":{},\"artifact\":{},\"saved\":{},\"chars\":{},\"est_tokens\":{},\"elements\":{},\"diff_lines\":{}}}", p.step, crate::ai_http::json_string(&p.mode), p.preview_only, crate::ai_http::json_string(&p.artifact), p.saved, p.chars, p.est_tokens, p.elements, p.diff_lines)).unwrap_or_else(|| "null".into());
+        format!("{{\"goal\":{},\"tasks\":[{}],\"passed\":{},\"summary\":{},\"steps\":[{}],\"assertions\":[{}],\"harness\":{},\"text_packet_latest\":{},\"text_packets\":[{}]}}", crate::ai_http::json_string(&self.goal), tasks, self.passed, crate::ai_http::json_string(&self.summary), steps, asserts, if self.harness.is_empty() { "null".into() } else { self.harness.clone() }, latest, packets)
     }
     pub fn write(&self, path: &str) -> Result<(), String> { let outcome = crate::ai_file::write_text_nonfatal("agent report", std::path::Path::new(path), &self.to_json()); if outcome.saved { Ok(()) } else { Err(format!("cannot write report {path}: {}", outcome.error.unwrap_or_default())) } }
 }
@@ -541,8 +545,10 @@ mod tests {
     use super::*;
     #[test] fn assertion_and_report() {
         assert!(Assertion::ScreenContains("Contacts".into()).check("Contacts list", false));
-        let r = Report { goal: "open".into(), tasks: vec!["open".into()], passed: true, summary: "ok".into(), steps: vec![], assertions: vec![("done".into(), true)], harness: "{\"tasks\":[]}".into() };
+        let r = Report { goal: "open".into(), tasks: vec!["open".into()], passed: true, summary: "ok".into(), steps: vec![], assertions: vec![("done".into(), true)], harness: "{\"tasks\":[]}".into(), text_packets: vec![TextPacketRecord { step: 1, mode: "preview".into(), preview_only: true, artifact: "step-001-ocr-tree-diff.txt".into(), saved: true, chars: 10, est_tokens: 3, elements: 1, diff_lines: 0, packet: "SCREEN ...".into() }] };
         assert!(r.to_json().contains("\"passed\":true")); assert!(r.to_json().contains("\"tasks\":[\"open\"]"));
+        assert!(r.to_json().contains("\"text_packet_latest\""));
+        assert!(r.to_json().contains("step-001-ocr-tree-diff.txt"));
     }
     #[test] fn vector_similarity_finds_related() {
         let mut m = Memory::load(None);

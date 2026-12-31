@@ -58,6 +58,12 @@ pub struct FileConfig {
     pub storyboard_max_bytes: Option<usize>,
     /// auto | always | never (when the storyboard image is sent to the model).
     pub storyboard_send: Option<String>,
+    /// preview | off | on. Preview (default) only shows the OCR/tree/diff
+    /// text packet; it does not change model input.
+    pub text_packet_mode: Option<String>,
+    pub text_packet_max_elements: Option<usize>,
+    pub text_packet_max_chars: Option<usize>,
+    pub text_packet_log: Option<bool>,
     pub explore_max_depth: Option<usize>,
     pub explore_max_nodes: Option<usize>,
     pub explore_max_actions: Option<usize>,
@@ -135,7 +141,7 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
         }
         if indent == 0 { section.clear(); }
         // Nested screenshot/watcher/ocr keys get their section prefix; ai: is transparent.
-        let key = if (section == "screenshot" || section == "watcher" || section == "ocr" || section == "explore" || section == "storyboard") && !key.starts_with(&format!("{section}_")) {
+        let key = if (section == "screenshot" || section == "watcher" || section == "ocr" || section == "explore" || section == "storyboard" || section == "text_packet") && !key.starts_with(&format!("{section}_")) {
             format!("{section}_{key}")
         } else { key };
         let bad = |what: &str| format!("line {line_no}: {key} must be {what}, got {value:?}");
@@ -217,6 +223,18 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
                     _ => return Err(bad("auto, always or never")),
                 });
             }
+            "text_packet" | "text_packet_mode" | "ai_text_packet" | "ai_text_packet_mode" => {
+                let mode = unquote(value).to_ascii_lowercase();
+                c.text_packet_mode = Some(match mode.as_str() {
+                    "preview" | "shadow" => "preview".into(),
+                    "off" | "false" | "no" | "disabled" | "disable" | "0" | "none" => "off".into(),
+                    "on" | "true" | "yes" | "enabled" | "enable" | "1" => "on".into(),
+                    _ => return Err(bad("preview, off or on")),
+                });
+            }
+            "text_packet_max_elements" | "text_packet_elements" | "ai_text_packet_max_elements" => z(&mut c.text_packet_max_elements)?,
+            "text_packet_max_chars" | "text_packet_chars" | "ai_text_packet_max_chars" => z(&mut c.text_packet_max_chars)?,
+            "text_packet_log" | "ai_text_packet_log" => b(&mut c.text_packet_log)?,
             "explore_max_depth" | "ai_explore_max_depth" => z(&mut c.explore_max_depth)?,
             "explore_max_nodes" | "ai_explore_max_nodes" => z(&mut c.explore_max_nodes)?,
             "explore_max_actions" | "explore_max_edges" | "ai_explore_max_actions" => z(&mut c.explore_max_actions)?,
@@ -332,5 +350,14 @@ mod tests {
         assert_eq!(parse("storyboard_send: never\n").unwrap().storyboard_send.as_deref(), Some("never"));
         assert!(parse("storyboard:\n  send: sometimes\n").is_err());
         assert!(parse("ocr:\n  language: eng;rm\n").is_err());
+        let tp = parse("text_packet:\n  mode: preview\n  max_elements: 18\n  max_chars: 4500\n  log: false\n").unwrap();
+        assert_eq!(tp.text_packet_mode.as_deref(), Some("preview"));
+        assert_eq!(tp.text_packet_max_elements, Some(18));
+        assert_eq!(tp.text_packet_max_chars, Some(4500));
+        assert_eq!(tp.text_packet_log, Some(false));
+        assert_eq!(parse("text_packet: on\n").unwrap().text_packet_mode.as_deref(), Some("on"));
+        assert_eq!(parse("text_packet: shadow\n").unwrap().text_packet_mode.as_deref(), Some("preview"));
+        assert_eq!(parse("model: m\n").unwrap().text_packet_mode, None);
+        assert!(parse("text_packet: sometimes\n").is_err());
     }
 }

@@ -151,6 +151,7 @@ body.no-sidebar #show-sidebar{display:block}
       <button type="button" role="tab" data-tab="harness" aria-selected="false">Harness</button>
       <button type="button" role="tab" data-tab="explore" aria-selected="false">Explore</button>
       <button type="button" role="tab" data-tab="memory" aria-selected="false">Memory</button>
+      <button type="button" role="tab" data-tab="text-packet" aria-selected="false">Text Packet</button>
       <button type="button" role="tab" data-tab="report" aria-selected="false">Report</button>
     </div>
     <div class="tabpane show" id="tab-activity" style="margin-top:10px">
@@ -173,6 +174,11 @@ body.no-sidebar #show-sidebar{display:block}
     <div class="tabpane" id="tab-memory" style="margin-top:10px">
       <div class="log" id="ai-graph"><span class="empty">No memory graph yet.</span></div>
     </div>
+    <div class="tabpane" id="tab-text-packet" style="margin-top:10px">
+      <div class="row" style="margin-bottom:8px"><span class="pill" id="text-packet-badge">PREVIEW</span><span class="hint" style="margin:0">OCR/tree/diff packet. Preview only: model input unchanged.</span><span class="spacer"></span><button type="button" class="small" id="copy-text-packet">Copy</button></div>
+      <div class="hint" id="text-packet-meta" style="margin:0 0 8px">No packet yet. It appears each captured ai step.</div>
+      <div class="log" id="ai-text-packet" style="max-height:520px"><span class="empty">No OCR/tree/diff packet yet.</span></div>
+    </div>
     <div class="tabpane" id="tab-report" style="margin-top:10px">
       <div class="log" id="ai-report"><span class="empty">No report yet.</span></div>
     </div>
@@ -183,7 +189,7 @@ body.no-sidebar #show-sidebar{display:block}
 <script>
 const $ = i => document.getElementById(i), c = $('c'), g = c.getContext('2d', { alpha: false });
 let ws, img, px, down = false, last = '', typing = false, half = false;
-let runState = 'idle', question = null, pendingControl = '';
+let runState = 'idle', question = null, pendingControl = '', latestTextPacket = '';
 const ACTIVE = ['running', 'waiting_llm', 'waiting_answer', 'pausing', 'paused', 'stopping'];
 let toastTimer = null;
 function toast(msg) {
@@ -267,6 +273,16 @@ function copyText(text, label) {
 $('copy-activity').onclick = () => copyText($('ai-transcript').innerText, 'Activity');
 $('clear-activity').onclick = () => { $('ai-transcript').innerHTML = '<div class="empty">Cleared.</div>'; };
 for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copyText($(b.dataset.copy).innerText, 'Text');
+$('copy-text-packet').onclick = () => copyText(latestTextPacket || $('ai-text-packet').innerText, 'Text packet');
+function renderTextPacket(v) {
+  try {
+    const p = JSON.parse(v);
+    latestTextPacket = p.packet || '';
+    $('text-packet-badge').textContent = p.preview_only ? 'PREVIEW' : (p.mode || 'on').toUpperCase();
+    $('text-packet-meta').textContent = 'step ' + p.step + ' · mode ' + p.mode + (p.preview_only ? ' · preview only, model input unchanged' : '') + ' · ' + p.chars + ' chars · ~' + p.est_tokens + ' tokens · ' + p.elements + ' elements · ' + p.diff_lines + ' diff lines · artifact ' + p.artifact + (p.saved ? ' (saved)' : ' (not saved)');
+    setLog('ai-text-packet', latestTextPacket);
+  } catch (err) { console.warn('tinydroid text packet parse', err); setLog('ai-text-packet', v); }
+}
 
 function setLog(id, text) { const el = $(id); el.textContent = text; el.scrollTop = el.scrollHeight; }
 function appendLog(id, text) {
@@ -421,6 +437,7 @@ function open() {
       else if (k === 'ai-harness-json') { try { renderTasks(JSON.parse(v)); } catch (err) { console.warn('tinydroid tasks parse', err); } }
       else if (k === 'ai-tasks') renderTasksText(v);
       else if (k === 'ai-graph') setLog('ai-graph', v);
+      else if (k === 'ai-text-packet') renderTextPacket(v);
       else if (k === 'ai-report') { setLog('ai-report', v); addEvent('report', v); }
       else if (k === 'ai-transcript') {
         const sp2 = v.indexOf(' '), kind = sp2 < 0 ? 'event' : v.slice(0, sp2), body = sp2 < 0 ? v : v.slice(sp2 + 1);
