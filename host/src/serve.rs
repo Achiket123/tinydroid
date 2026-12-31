@@ -407,7 +407,7 @@ impl Serve {
     }
     fn cache_ai(&mut self, line: &str) {
         let Some((kind, _)) = line.split_once(' ') else { return };
-        if !matches!(kind, "ai-goal" | "ai-status" | "ai-harness" | "ai-harness-json" | "ai-tasks" | "ai-tool" | "ai-graph" | "ai-report" | "ai-explore" | "ai-control" | "ai-question" | "ai-text-packet") { return; }
+        if !matches!(kind, "ai-goal" | "ai-status" | "ai-harness" | "ai-harness-json" | "ai-tasks" | "ai-tool" | "ai-graph" | "ai-report" | "ai-explore" | "ai-control" | "ai-question" | "ai-text-packet" | "ai-recording") { return; }
         match self.ai_cache.iter_mut().find(|(k, _)| k == kind) {
             Some(slot) => slot.1 = line.to_string(),
             None => self.ai_cache.push((kind.to_string(), line.to_string())),
@@ -815,7 +815,7 @@ mod tests {
             "ai-control-ack", "ai-control", "ai-harness-json", "hello", "viewers",
             "input-ack", "Not connected yet", // say() is never silent
             "data-tab=\"activity\"", "data-tab=\"harness\"", "data-tab=\"explore\"",
-            "data-tab=\"memory\"", "data-tab=\"report\"", "data-tab=\"text-packet\"",
+            "data-tab=\"memory\"", "data-tab=\"report\"", "data-tab=\"text-packet\"", "data-tab=\"recording\"",
             "id=\"ai-text-packet\"", "id=\"copy-text-packet\"", "id=\"text-packet-badge\"",
             "ai-text-packet", "renderTextPacket", "latestTextPacket",
             "inForm", // sidebar typing is not hijacked as device keys
@@ -829,6 +829,7 @@ mod tests {
         assert!(src.contains("handle_ai_control(&s)"));
         assert!(src.contains("input-ack Rotate"));
         assert!(src.contains("\"ai-text-packet\"")); // cached for late viewers
+        assert!(src.contains("\"ai-recording\""));
         assert!(!src.contains(concat!("ai::stop(crate::ai::", "shared_controls())")));
         // Old garbage panel markers are gone.
         assert!(!html.contains("position:fixed;right:12px;top:12px;width:280px"));

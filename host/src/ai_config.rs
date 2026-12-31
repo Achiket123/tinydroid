@@ -84,6 +84,13 @@ pub struct FileConfig {
     pub explore_memory: Option<bool>,
     pub explore_fresh: Option<bool>,
     pub explore_recheck: Option<bool>,
+    pub recording_enabled: Option<bool>,
+    pub recording_dir: Option<String>,
+    pub recording_ocr_delta: Option<bool>,
+    pub recording_max_crops: Option<usize>,
+    pub recording_keyframe_quality: Option<i32>,
+    pub recording_keyframe_max_kb: Option<usize>,
+    pub recording_export: Option<String>,
     pub launch_timeout_secs: Option<u64>,
     pub package: Option<String>,
     pub report: Option<String>,
@@ -144,7 +151,7 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
         }
         if indent == 0 { section.clear(); }
         // Nested screenshot/watcher/ocr keys get their section prefix; ai: is transparent.
-        let key = if (section == "screenshot" || section == "watcher" || section == "ocr" || section == "explore" || section == "storyboard" || section == "text_packet") && !key.starts_with(&format!("{section}_")) {
+        let key = if (section == "screenshot" || section == "watcher" || section == "ocr" || section == "explore" || section == "storyboard" || section == "text_packet" || section == "recording") && !key.starts_with(&format!("{section}_")) {
             format!("{section}_{key}")
         } else { key };
         let bad = |what: &str| format!("line {line_no}: {key} must be {what}, got {value:?}");
@@ -258,6 +265,20 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
             "explore_memory" | "ai_explore_memory" => b(&mut c.explore_memory)?,
             "explore_fresh" | "ai_explore_fresh" => b(&mut c.explore_fresh)?,
             "explore_recheck" | "ai_explore_recheck" => b(&mut c.explore_recheck)?,
+            "recording" | "recording_enabled" | "ai_recording" => b(&mut c.recording_enabled)?,
+            "recording_dir" | "ai_recording_dir" => c.recording_dir = Some(s()),
+            "recording_ocr_delta" | "ai_recording_ocr_delta" => b(&mut c.recording_ocr_delta)?,
+            "recording_max_crops" | "recording_crops" | "ai_recording_max_crops" => z(&mut c.recording_max_crops)?,
+            "recording_keyframe_quality" | "ai_recording_keyframe_quality" => c.recording_keyframe_quality = Some(value.parse().map_err(|_| bad("a whole number"))?),
+            "recording_keyframe_max_kb" | "recording_keyframe_kb" | "ai_recording_keyframe_max_kb" => z(&mut c.recording_keyframe_max_kb)?,
+            "recording_export" | "ai_recording_export" => {
+                let format = unquote(value).to_ascii_lowercase();
+                c.recording_export = Some(match format.as_str() {
+                    "none" | "off" | "" => "none".into(),
+                    "mp4" | "webm" | "gif" => format,
+                    _ => return Err(bad("none, mp4, webm or gif")),
+                });
+            }
             "launch_timeout_secs" | "launch_timeout" | "ai_launch_timeout_secs" | "first_frame_timeout_secs" => u(&mut c.launch_timeout_secs)?,
             "package" | "ai_package" => c.package = Some(s()),
             "report" | "ai_report" => c.report = Some(s()),
@@ -365,5 +386,15 @@ mod tests {
         assert_eq!(parse("text_packet: shadow\n").unwrap().text_packet_mode.as_deref(), Some("preview"));
         assert_eq!(parse("model: m\n").unwrap().text_packet_mode, None);
         assert!(parse("text_packet: sometimes\n").is_err());
+        let rec = parse("recording:\n  enabled: true\n  dir: runs\n  ocr_delta: true\n  max_crops: 3\n  keyframe_quality: 55\n  keyframe_max_kb: 96\n  export: none\n").unwrap();
+        assert_eq!(rec.recording_enabled, Some(true));
+        assert_eq!(rec.recording_dir.as_deref(), Some("runs"));
+        assert_eq!(rec.recording_ocr_delta, Some(true));
+        assert_eq!(rec.recording_max_crops, Some(3));
+        assert_eq!(rec.recording_keyframe_quality, Some(55));
+        assert_eq!(rec.recording_keyframe_max_kb, Some(96));
+        assert_eq!(rec.recording_export.as_deref(), Some("none"));
+        assert_eq!(parse("recording_export: mp4\n").unwrap().recording_export.as_deref(), Some("mp4"));
+        assert!(parse("recording:\n  export: avi\n").is_err());
     }
 }

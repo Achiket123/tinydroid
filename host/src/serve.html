@@ -153,6 +153,7 @@ body.no-sidebar #show-sidebar{display:block}
       <button type="button" role="tab" data-tab="explore" aria-selected="false">Explore</button>
       <button type="button" role="tab" data-tab="memory" aria-selected="false">Memory</button>
       <button type="button" role="tab" data-tab="text-packet" aria-selected="false">Text Packet</button>
+      <button type="button" role="tab" data-tab="recording" aria-selected="false">Recording</button>
       <button type="button" role="tab" data-tab="report" aria-selected="false">Report</button>
     </div>
     <div class="tabpane show" id="tab-activity" style="margin-top:10px">
@@ -179,6 +180,10 @@ body.no-sidebar #show-sidebar{display:block}
       <div class="row" style="margin-bottom:8px"><span class="pill" id="text-packet-badge">PREVIEW</span><span class="hint" style="margin:0">OCR/tree/diff packet. Preview only: model input unchanged.</span><span class="spacer"></span><button type="button" class="small" id="copy-text-packet">Copy</button></div>
       <div class="hint" id="text-packet-meta" style="margin:0 0 8px">No packet yet. It appears each captured ai step.</div>
       <div class="log" id="ai-text-packet" style="max-height:520px"><span class="empty">No OCR/tree/diff packet yet.</span></div>
+    </div>
+    <div class="tabpane" id="tab-recording" style="margin-top:10px">
+      <div class="row" style="margin-bottom:8px"><span class="pill">DELTA</span><span class="hint" style="margin:0">No MP4 during run: keyframes + crops + OCR delta timeline. Open report.html in the bundle for the player.</span><span class="spacer"></span><button type="button" class="small" data-copy="ai-recording">Copy</button></div>
+      <div class="log" id="ai-recording"><span class="empty">No recording yet. It appears when an ai/explore run starts.</span></div>
     </div>
     <div class="tabpane" id="tab-report" style="margin-top:10px">
       <div class="log" id="ai-report"><span class="empty">No report yet.</span></div>
@@ -442,6 +447,7 @@ function open() {
       else if (k === 'ai-tasks') renderTasksText(v);
       else if (k === 'ai-graph') setLog('ai-graph', v);
       else if (k === 'ai-text-packet') renderTextPacket(v);
+      else if (k === 'ai-recording') setLog('ai-recording', v);
       else if (k === 'ai-report') { setLog('ai-report', v); addEvent('report', v); }
       else if (k === 'ai-transcript') {
         const sp2 = v.indexOf(' '), kind = sp2 < 0 ? 'event' : v.slice(0, sp2), body = sp2 < 0 ? v : v.slice(sp2 + 1);

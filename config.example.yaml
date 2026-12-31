@@ -117,6 +117,20 @@ text_packet:
   max_chars: 6000
   log: true
 
+# Delta recording bundle (no MP4 during the run): keyframes only on
+# template change, changed-region crops, storyboard/packet refs and an
+# appended OCR-delta timeline. Open runs/<run-id>/report.html (ai) or
+# runs/explore-.../recording/report.html (explore) in a browser.
+# export: none|mp4|webm|gif runs ffmpeg at the end only when set.
+recording:
+  enabled: true
+  dir: runs
+  ocr_delta: true
+  max_crops: 3
+  keyframe_quality: 55
+  keyframe_max_kb: 96
+  export: none
+
 # Deterministic graph exploration (explore command, no LLM key needed):
 #   .\tinydroid.exe --serve 8080 --net --ai-package com.example.contacts_manager explore "Contacts manager"
 # Screen = node, button = edge (view tree + OCR boxes). Safe mode records

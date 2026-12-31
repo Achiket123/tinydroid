@@ -6,6 +6,7 @@ use crate::ai_http;
 use crate::ai_ocr::{self, OcrError, OcrMode, OcrResult};
 use crate::ai_storyboard;
 use crate::ai_text_packet::{self, TextPacketMode};
+use crate::ai_recording::{self, Event as RecordingEvent, Recorder};
 use tinydroid_core::machine::Machine;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -87,6 +88,7 @@ pub struct Config {
     pub text_packet_log: bool,
     /// True when this process is the re-exec after an app Open: resume
     /// step/task from the state file instead of restarting at step 1.
+    pub recording: ai_recording::Settings,
     pub resume: bool,
     pub launch_timeout_secs: u64,
     /// Deterministic graph exploration settings (explore command).
@@ -1387,6 +1389,10 @@ struct CapturedScreen {
     height: usize,
     frame_seq: u32,
     meaningful: bool,
+    /// 5fps watcher delta events: changed-region crop OCR only, never
+    /// one event per unchanged frame.
+    watcher_deltas: Vec<ai_recording::WatcherDelta>,
+    watcher_no_change_frames: u64,
 }
 
 fn frame_meaningful(tiles: &TileSignature) -> bool {
@@ -1449,6 +1455,48 @@ fn decide_image_policy(send_policy: &str, vision: bool, has_storyboard: bool, tr
     }
 }
 
+
+fn changed_signature_rect(prev: &[u8], curr: &[u8], width: usize, height: usize) -> Option<((usize, usize, usize, usize), usize)> {
+    if prev.len() < 32 * 32 || curr.len() < 32 * 32 || width == 0 || height == 0 { return None; }
+    let (mut min_cx, mut min_cy, mut max_cx, mut max_cy, mut changed) = (32usize, 32usize, 0usize, 0usize, 0usize);
+    for cy in 2..32 {
+        for cx in 0..32 {
+            let i = cy * 32 + cx;
+            if prev[i].abs_diff(curr[i]) > 18 {
+                changed += 1;
+                min_cx = min_cx.min(cx); min_cy = min_cy.min(cy);
+                max_cx = max_cx.max(cx); max_cy = max_cy.max(cy);
+            }
+        }
+    }
+    if changed == 0 { return None; }
+    let pad_x = width / 60 + 8;
+    let pad_y = height / 80 + 8;
+    let x = (min_cx * width / 32).saturating_sub(pad_x);
+    let y = (min_cy * height / 32).saturating_sub(pad_y);
+    let x1 = (((max_cx + 1) * width / 32) + pad_x).min(width);
+    let y1 = (((max_cy + 1) * height / 32) + pad_y).min(height);
+    Some(((x, y, (x1 - x).max(1), (y1 - y).max(1)), changed))
+}
+
+fn crop_pixels(pixels: &[u32], width: usize, rect: (usize, usize, usize, usize)) -> Vec<u32> {
+    let (x, y, w, h) = rect;
+    let mut out = Vec::with_capacity(w * h);
+    for row in y..y + h {
+        for col in x..x + w {
+            out.push(pixels.get(row * width + col).copied().unwrap_or(0xff00_0000));
+        }
+    }
+    out
+}
+
+fn meaningful_delta_words(normalized: &str, known: &std::collections::HashSet<String>) -> Vec<String> {
+    normalized.split_whitespace()
+        .filter(|w| w.len() >= 3 && !w.chars().all(|c| c.is_ascii_digit()))
+        .filter(|w| !known.contains(*w))
+        .map(|w| w.to_string()).collect()
+}
+
 fn capture_screenshot(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), tree: &str, config: &Config) -> Result<CapturedScreen, String> {
     capture_screenshot_timeout(m, settle, tree, config, CAPTURE_TIMEOUT_SECS)
 }
@@ -1464,6 +1512,12 @@ fn capture_screenshot_timeout(m: &mut Machine, settle: &mut impl FnMut(&mut Mach
     let mut storyboard_frames: Vec<ai_storyboard::Frame> = Vec::new();
     let mut last_kept_sig: Option<Vec<u8>> = None;
     let mut last_log = 0u64;
+    let mut watcher_deltas: Vec<ai_recording::WatcherDelta> = Vec::new();
+    let mut watcher_no_change_frames = 0u64;
+    let mut delta_ocr_count = 0usize;
+    let mut last_delta_ocr: Option<Instant> = None;
+    let mut known_delta_words: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut delta_ocr_warned = false;
     let mut pixels = loop {
         // Panel pause/stop also gates the watcher: a paused run must not
         // keep sampling/sending frames, and Stop must not wait out the
@@ -1504,6 +1558,80 @@ fn capture_screenshot_timeout(m: &mut Machine, settle: &mut impl FnMut(&mut Mach
                         if stable_since.is_none() { stable_since = Some(Instant::now()); }
                     }
                     Some(_) => { changed_frames += 1; stable_since = None; }
+                }
+                // 5fps OCR delta timeline: cheap signature diff every
+                // frame, OCR only a bounded changed-region crop, append
+                // only meaningful new text. Unchanged frames are counted,
+                // never appended. This timeline is recording evidence;
+                // it is not sent to the LLM.
+                match diff {
+                    Some(d) if d < config.watcher_threshold_pct => { watcher_no_change_frames += 1; }
+                    Some(d) if config.recording.enabled && config.recording.ocr_delta
+                        && delta_ocr_count < config.recording.max_crops
+                        && last_delta_ocr.is_none_or(|t| t.elapsed() >= Duration::from_millis(400)) => {
+                        if let (Some(prev), Some((rect, changed_cells))) =
+                            (prev_sig.as_ref(), prev_sig.as_ref().and_then(|prev| changed_signature_rect(prev, &sig, w.max(0) as usize, h.max(0) as usize)))
+                        {
+                            let _ = prev;
+                            let coverage = (rect.2 * rect.3) as f64 * 100.0
+                                / ((w.max(1) * h.max(1)) as f64);
+                            last_delta_ocr = Some(Instant::now());
+                            delta_ocr_count += 1;
+                            if coverage > 65.0 {
+                                watcher_deltas.push(ai_recording::WatcherDelta {
+                                    t_offset_ms: started.elapsed().as_millis() as u64,
+                                    kind: "changed_region".into(),
+                                    detail: format!("full-screen change diff={d:.2}% changed_cells={changed_cells} coverage={coverage:.0}%; no crop OCR, stable keyframe OCR follows"),
+                                    rect: Some(rect), diff_pct: d, changed_cells, ..Default::default()
+                                });
+                            } else {
+                                let crop = crop_pixels(&p, w.max(0) as usize, rect);
+                                let (_, _, crop_jpeg) = encode_sized(&crop, rect.2, rect.3, 720,
+                                    config.recording.keyframe_quality,
+                                    config.recording.keyframe_max_kb.max(8) * 1024);
+                                let mut kind = "changed_region".to_string();
+                                let mut text = String::new();
+                                let mut detail = format!("changed region diff={d:.2}% changed_cells={changed_cells} rect={rect:?} coverage={coverage:.0}%");
+                                if config.ocr_mode != OcrMode::Off {
+                                    eprintln!("AI recording ocr_delta: crop rect={rect:?} ocr_input={}x{} diff={d:.2}% changed_cells={changed_cells}", rect.2, rect.3);
+                                    match run_ocr_on_frame_settling(m, settle, config, &crop, rect.2, rect.3, &mut delta_ocr_warned) {
+                                        Ok(outcome) => {
+                                            if let Some(result) = outcome.result() {
+                                                let new_words = meaningful_delta_words(&result.normalized, &known_delta_words);
+                                                if !new_words.is_empty() {
+                                                    kind = "transient_text".into();
+                                                    text = result.text.trim().chars().take(300).collect();
+                                                    detail = format!("{detail} new_words={new_words:?}");
+                                                    for word in result.normalized.split_whitespace() {
+                                                        known_delta_words.insert(word.to_string());
+                                                    }
+                                                } else {
+                                                    detail = format!("{detail} ocr=no meaningful new text");
+                                                }
+                                            } else {
+                                                detail = format!("{detail} ocr={}", outcome.status());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            detail = format!("{detail} ocr_delta_nonfatal_error={e}");
+                                            eprintln!("AI recording ocr_delta: nonfatal OCR error: {e}");
+                                        }
+                                    }
+                                }
+                                // Skip pure-noise changed regions with no
+                                // text and tiny coverage (spinner/cursor).
+                                if kind == "transient_text" || coverage >= 1.0 {
+                                    watcher_deltas.push(ai_recording::WatcherDelta {
+                                        t_offset_ms: started.elapsed().as_millis() as u64,
+                                        kind, text, detail, rect: Some(rect),
+                                        ocr_input: Some((rect.2, rect.3)),
+                                        crop_jpeg: Some(crop_jpeg), diff_pct: d, changed_cells,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 let stable_for = stable_since.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0);
                 let waited_ms = started.elapsed().as_millis() as u64;
@@ -1547,7 +1675,7 @@ fn capture_screenshot_timeout(m: &mut Machine, settle: &mut impl FnMut(&mut Mach
     let meaningful = frame_meaningful(&tiles);
     eprintln!("AI screenshot: {w}x{h} -> {sw}x{sh} jpeg_bytes={} capture_wait={:.1}s attempts={attempts} watcher_frames={frames} frame_seq={} meaningful={meaningful} {}", jpeg.len(), started.elapsed().as_secs_f64(), m.screen_seq(), signal(config).diagnostics());
     if jpeg.is_empty() { return Err(format!("screenshot capture failed: JPEG encode produced 0 bytes for {w}x{h}")); }
-    Ok(CapturedScreen { storyboard_frames, capture_ms: started.elapsed().as_millis() as u64, scaled_width: sw, scaled_height: sh, jpeg, signature: sig, tiles, clean_pixels, width: w as usize, height: h as usize, frame_seq: m.screen_seq(), meaningful })
+    Ok(CapturedScreen { watcher_deltas, watcher_no_change_frames, storyboard_frames, capture_ms: started.elapsed().as_millis() as u64, scaled_width: sw, scaled_height: sh, jpeg, signature: sig, tiles, clean_pixels, width: w as usize, height: h as usize, frame_seq: m.screen_seq(), meaningful })
 }
 
 /// Run state that must survive the process re-exec when an app Opens
@@ -1967,6 +2095,15 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
         Ok(dir) => { println!("AI screenshots: {}", dir.display()); Some(dir) }
         Err(e) => { eprintln!("AI warning: {e}; screenshot_saved=false, continuing run with in-memory screenshots"); None }
     };
+    // Delta recording bundle (no MP4): keyframes/crops/packets/timeline.
+    // Env var survives the app-launch re-exec so one run = one bundle.
+    let resumed_recording_dir = std::env::var("TINYDROID_AI_RECORDING_DIR").ok();
+    let mut recorder: Option<Recorder> = Recorder::create(
+        config.recording.clone(), "ai", goal, resumed_recording_dir.as_deref());
+    if let Some(rec) = &recorder {
+        std::env::set_var("TINYDROID_AI_RECORDING_DIR", rec.dir.to_string_lossy().into_owned());
+        push_event(&controls, "recording", &rec.status_line());
+    }
     // Preserve step/task across the re-exec that an app Open triggers.
     let state_path = resume_state_path(config.resume);
     let checkpoint_file = checkpoint_path(config);
@@ -2073,6 +2210,35 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
     eprintln!("AI harness: test_value={record_name:?} planned {} sequential task(s), active {}/{}", tasks.len(), task_idx + 1, tasks.len());
     eprintln!("AI harness checklist:\n{}", harness.checklist_text());
     push_harness(&controls, &harness);
+    macro_rules! rec_event {
+        ($event:expr) => {{
+            if let Some(rec) = recorder.as_mut() {
+                rec.event($event);
+                push_event(&controls, "recording", &rec.status_line());
+            }
+        }};
+    }
+    macro_rules! rec_finish {
+        ($passed:expr, $summary:expr) => {{
+            if let Some(rec) = recorder.as_mut() {
+                rec.finish($passed, $summary);
+                push_event(&controls, "recording", &rec.status_line());
+            }
+        }};
+    }
+    {
+        let mut event = RecordingEvent::new("run_started",
+            format!("goal={goal:?} tasks={} resumed={} recording=delta(no-mp4) watcher_fps={} ocr_delta={}",
+                tasks.len(), resumed.is_some(), config.watcher_fps, config.recording.ocr_delta));
+        event.task_idx = task_idx;
+        event.task = tasks[task_idx].clone();
+        event.title = goal.to_string();
+        rec_event!(event);
+        let mut event = RecordingEvent::new("task_started", tasks[task_idx].clone());
+        event.task_idx = task_idx;
+        event.task = tasks[task_idx].clone();
+        rec_event!(event);
+    }
     if resumed.is_none() {
         memory.record("goal", goal);
         for (i, task) in harness.tasks.iter().enumerate() { memory.record("task", &format!("{}/{} {} preconditions={:?} checks={}", i + 1, tasks.len(), task.title, task.preconditions, task.check_lines().join("; "))); }
@@ -2114,6 +2280,8 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
     let mut network_round = resumed.as_ref().map(|st| st.network_attempt).unwrap_or(0);
     let mut network_waited_secs = 0u64;
     let mut last_packet_artifact = resumed.as_ref().map(|st| st.packet_artifact.clone()).unwrap_or_default();
+    let mut previous_recording_template = String::new();
+    let mut previous_recording_text = String::new();
     if config.text_packet_mode == TextPacketMode::Preview {
         eprintln!("AI text packet: preview/shadow mode - OCR/tree/diff packet is saved, logged and shown in the sidebar Text Packet tab; model input is unchanged");
     } else if config.text_packet_mode == TextPacketMode::On {
@@ -2139,6 +2307,12 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             set_status(&controls, &format!("task {}/{} done harness checker: {evidence}", task_idx + 1, tasks.len()));
             push_event(&controls, "tool", &format!("done task {}/{}: {evidence}", task_idx + 1, tasks.len()));
             push_harness(&controls, &harness);
+            {
+                let mut event = RecordingEvent::new("task_passed", evidence.clone());
+                event.step = $step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                event.checker = evidence.clone();
+                rec_event!(event);
+            }
             if harness.all_passed() {
                 agent_report.passed = true;
                 agent_report.summary = evidence.clone();
@@ -2148,6 +2322,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                 write_report(config, true, &evidence, executed, start.elapsed().as_millis() as u64, assertions.clone());
                 let _ = std::fs::remove_file(&state_path); let _ = std::fs::remove_file(&checkpoint_file);
+                rec_finish!(true, &evidence);
                 println!("PASS: {evidence}");
                 return Ok(());
             }
@@ -2156,6 +2331,11 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             task_typed = false;
             done_rejections = 0;
             eprintln!("AI harness: sequential gate advancing to task {}/{}: {} test_value={record_name:?}", task_idx + 1, tasks.len(), tasks[task_idx]);
+            {
+                let mut event = RecordingEvent::new("task_started", tasks[task_idx].clone());
+                event.step = $step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                rec_event!(event);
+            }
             save_state!($step);
         }};
     }
@@ -2172,6 +2352,12 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             set_status(&controls, &format!("task {}/{} done deterministic: {evidence}", task_idx + 1, tasks.len()));
             push_event(&controls, "tool", &format!("done task {}/{}: {evidence}", task_idx + 1, tasks.len()));
             push_harness(&controls, &harness);
+            {
+                let mut event = RecordingEvent::new("task_passed", evidence.clone());
+                event.step = $step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                event.checker = evidence.clone();
+                rec_event!(event);
+            }
             if harness.all_passed() {
                 agent_report.passed = true;
                 agent_report.summary = evidence.clone();
@@ -2179,6 +2365,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 memory.record("run", &format!("goal={goal} passed=true summary={evidence}"));
                 agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                 write_report(config, true, &evidence, executed, start.elapsed().as_millis() as u64, assertions.clone());
+                rec_finish!(true, &evidence);
                 println!("PASS: {evidence}");
                 return Ok(());
             }
@@ -2187,6 +2374,11 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             task_typed = false;
             deterministic_open_attempted = false;
             eprintln!("AI harness: sequential gate advancing to task {}/{}: {}", task_idx + 1, tasks.len(), tasks[task_idx]);
+            {
+                let mut event = RecordingEvent::new("task_started", tasks[task_idx].clone());
+                event.step = $step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                rec_event!(event);
+            }
             save_state!($step);
         }};
     }
@@ -2221,8 +2413,8 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
 
     let mut step = first_step;
     'step_loop: while step <= config.max_steps {
-        if let Err(summary) = wait_if_paused(m, settle, &controls) { write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); return Err(summary); }
-        if start.elapsed() >= timeout { let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (see AI LLM logs above)", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx]); write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); return Err(summary); }
+        if let Err(summary) = wait_if_paused(m, settle, &controls) { write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); rec_finish!(false, &summary); return Err(summary); }
+        if start.elapsed() >= timeout { let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (see AI LLM logs above)", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx]); write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); rec_finish!(false, &summary); return Err(summary); }
         let capture_started_at = Instant::now();
         let tree = capture_tree(m, settle, &view_buffer);
         let tree_fp = tree_fingerprint(&tree);
@@ -2247,11 +2439,18 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
         let mut current_ocr: Option<OcrResult> = None;
         let mut current_frame: Option<(Vec<u32>, usize, usize)> = None;
         let mut current_important;
+        let mut step_watcher_deltas: Vec<ai_recording::WatcherDelta> = Vec::new();
+        let mut step_watcher_no_change = 0u64;
+        let mut step_capture_ms = 0u64;
+        let mut step_storyboard_artifact = String::new();
         let capture_timeout = if step == first_step && (resumed.is_some() || config.package.is_some()) {
             config.launch_timeout_secs.max(DEFAULT_LAUNCH_TIMEOUT_SECS)
         } else { CAPTURE_TIMEOUT_SECS };
         match capture_screenshot_timeout(m, settle, &tree, config, capture_timeout) {
             Ok(captured) => {
+                step_watcher_deltas = captured.watcher_deltas.clone();
+                step_watcher_no_change = captured.watcher_no_change_frames;
+                step_capture_ms = captured.capture_ms;
                 let first_screen = last_sent.is_none();
                 let global_diff = last_sent.as_ref().map(|prev| frame_diff_pct(&prev.signature, &captured.signature));
                 let tiles_diff = last_sent.as_ref().map(|prev| tile_diff(&prev.tiles, &captured.tiles));
@@ -2404,6 +2603,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                         let model_max_bytes = (config.storyboard_max_bytes / 2).clamp(8 * 1024, 32 * 1024);
                         let (mw, mh, model_jpeg) = encode_sized(&board.pixels, board.width, board.height, model_max_dim, config.storyboard_quality.min(45), model_max_bytes);
                         let artifact = format!("step-{step:03}-storyboard.jpg");
+                        step_storyboard_artifact = artifact.clone();
                         let saved = match &screenshot_run_dir {
                             Some(dir) => ai_file::write_bytes_nonfatal("AI storyboard", &dir.join(&artifact), &board_jpeg).saved,
                             None => false,
@@ -2425,6 +2625,8 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                     eprintln!("{summary}");
                     set_status(&controls, &summary);
                     write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                    { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+                    rec_finish!(false, &summary);
                     return Err(summary);
                 }
                 let tree_changed = last_sent.as_ref().map(|prev| prev.tree_hash != tree_fp.hash);
@@ -2462,6 +2664,13 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             for note in &outcome.notes {
                 eprintln!("AI harness checker: {note}");
                 push_event(&controls, "thinking", &format!("Harness checker: {note}"));
+                let mut event = RecordingEvent::new("checker_evidence", note.clone());
+                event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                event.checker = note.clone();
+                event.template = observation.template.clone();
+                event.fingerprint = current_fingerprint.clone();
+                event.screen_kind = observation.kind.as_str().to_string();
+                rec_event!(event);
             }
             for result in &outcome.check_results {
                 eprintln!("AI harness checker: task {}/{} {result}", task_idx + 1, tasks.len());
@@ -2579,6 +2788,130 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 current_text_packet = Some(emitted.text);
             }
         }
+        // Delta recording for this capture: watcher OCR-delta events,
+        // template/text diff, transient/error/loading/dialog, keyframe
+        // only on template change, storyboard + packet refs. The appended
+        // timeline is evidence only; it is never sent to the LLM.
+        if recorder.is_some() {
+            let now_ms = recorder.as_ref().map(|r| r.elapsed_ms()).unwrap_or(0);
+            let capture_start_ms = now_ms.saturating_sub(step_capture_ms);
+            if let Some(rec) = recorder.as_mut() { rec.note_no_change(step_watcher_no_change); }
+            for delta in &step_watcher_deltas {
+                let artifact = match (&delta.crop_jpeg, recorder.as_mut()) {
+                    (Some(jpeg), Some(rec)) => rec.save_crop(step, jpeg),
+                    _ => String::new(),
+                };
+                let mut event = RecordingEvent::new(&delta.kind,
+                    if delta.text.is_empty() { delta.detail.clone() } else { format!("{} | {}", delta.text, delta.detail) });
+                event.t_ms = capture_start_ms + delta.t_offset_ms;
+                event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                event.template = observation.template.clone();
+                event.fingerprint = current_fingerprint.clone();
+                event.screen_kind = observation.kind.as_str().to_string();
+                event.artifact = artifact;
+                event.width = width.max(0) as usize; event.height = height.max(0) as usize;
+                if let Some((x, y, w, h)) = delta.rect {
+                    event.x = Some((x + w / 2) as f32); event.y = Some((y + h / 2) as f32);
+                }
+                event.diff = format!("watcher diff={:.2}% changed_cells={} ocr_input={:?}",
+                    delta.diff_pct, delta.changed_cells, delta.ocr_input);
+                rec_event!(event);
+            }
+            let template_changed = !previous_recording_template.is_empty()
+                && previous_recording_template != observation.template;
+            if template_changed {
+                let mut event = RecordingEvent::new("screen_template_changed",
+                    format!("{} -> {}", previous_recording_template, observation.template));
+                event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                event.template = observation.template.clone();
+                event.fingerprint = current_fingerprint.clone();
+                event.screen_kind = observation.kind.as_str().to_string();
+                rec_event!(event);
+            }
+            let (added, gone) = ai_recording::text_delta(&previous_recording_text, &current_screen_text);
+            if !added.is_empty() || !gone.is_empty() {
+                let mut event = RecordingEvent::new("text_delta",
+                    format!("appeared={added:?} gone={gone:?}"));
+                event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                event.template = observation.template.clone();
+                event.fingerprint = current_fingerprint.clone();
+                event.screen_kind = observation.kind.as_str().to_string();
+                event.diff = format!("+{} -{}", added.join(" "), gone.join(" "));
+                rec_event!(event);
+            }
+            for board_event in &storyboard_events {
+                let kind = if board_event.contains("transient") { "transient_text" }
+                    else if board_event.contains("error") { "error_text" }
+                    else if board_event.contains("loading_started") { "loading_started" }
+                    else if board_event.contains("loading_finished") { "loading_finished" }
+                    else if board_event.contains("dialog_opened") { "dialog_opened" }
+                    else if board_event.contains("dialog_closed") { "dialog_closed" }
+                    else if board_event.contains("template_changed") { "screen_template_changed" }
+                    else { "storyboard_event" };
+                if kind == "screen_template_changed" && template_changed { continue; }
+                let mut event = RecordingEvent::new(kind, board_event.clone());
+                event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                event.template = observation.template.clone();
+                event.fingerprint = current_fingerprint.clone();
+                event.screen_kind = observation.kind.as_str().to_string();
+                rec_event!(event);
+            }
+            if !transient_text.trim().is_empty()
+                && !storyboard_events.iter().any(|e| e.contains("transient")) {
+                let mut event = RecordingEvent::new("transient_text", transient_text.clone());
+                event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                event.template = observation.template.clone();
+                event.fingerprint = current_fingerprint.clone();
+                event.screen_kind = observation.kind.as_str().to_string();
+                rec_event!(event);
+            }
+            // Keyframe only first/template-change/final-pass capture.
+            let mut keyframe_rel = String::new();
+            if previous_recording_template.is_empty() || template_changed || final_checker_evidence.is_some() {
+                if let (Some((pixels, fw, fh)), Some(rec)) = (&current_frame, recorder.as_mut()) {
+                    let (_, _, jpeg) = encode_sized(pixels, *fw, *fh, 720,
+                        config.recording.keyframe_quality,
+                        config.recording.keyframe_max_kb.max(8) * 1024);
+                    keyframe_rel = rec.save_keyframe(step, &jpeg);
+                }
+            }
+            let mut storyboard_rel = String::new();
+            if !step_storyboard_artifact.is_empty() {
+                if let (Some(dir), Some(rec)) = (&screenshot_run_dir, recorder.as_mut()) {
+                    storyboard_rel = rec.copy_artifact(&dir.join(&step_storyboard_artifact),
+                        "storyboards", &step_storyboard_artifact);
+                }
+            }
+            let mut packet_rel = String::new();
+            if let Some(packet_text) = &current_text_packet {
+                if let Some(rec) = recorder.as_mut() {
+                    packet_rel = rec.save_packet(step, packet_text);
+                }
+            }
+            let artifact = if !keyframe_rel.is_empty() { keyframe_rel }
+                else if !storyboard_rel.is_empty() { storyboard_rel.clone() }
+                else { packet_rel.clone() };
+            let mut event = RecordingEvent::new("step_captured",
+                format!("screen={} template={} fingerprint={} important={} unchanged={} watcher_deltas={} no_change_frames={} keyframe={} storyboard={} packet={}",
+                    observation.kind.as_str(), observation.template, current_fingerprint,
+                    current_important, screen_unchanged, step_watcher_deltas.len(),
+                    step_watcher_no_change,
+                    if artifact.starts_with("frames/") { artifact.as_str() } else { "none(template unchanged)" },
+                    storyboard_rel, packet_rel));
+            event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+            event.title = format!("{} {}", observation.kind.as_str(), observation.template);
+            event.template = observation.template.clone();
+            event.fingerprint = current_fingerprint.clone();
+            event.screen_kind = observation.kind.as_str().to_string();
+            event.artifact = artifact;
+            event.width = width.max(0) as usize; event.height = height.max(0) as usize;
+            event.diff = format!("+{} -{}", added.join(" "), gone.join(" "));
+            event.checker = harness.active_task()
+                .map(|t| format!("pending={:?}", t.pending_checks())).unwrap_or_default();
+            rec_event!(event);
+            previous_recording_template = observation.template.clone();
+            previous_recording_text = current_screen_text.clone();
+        }
         if let Some(evidence) = final_checker_evidence.take() {
             complete_verified_task!(evidence, step);
         }
@@ -2593,6 +2926,9 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             push_harness(&controls, &harness);
             agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
             write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+            rec_finish!(false, &summary);
+            { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+            rec_finish!(false, &summary);
             return Err(summary);
         }
         // Deterministic primary submit: filled form + clearly labelled
@@ -2613,6 +2949,20 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 let notes = harness.record_action(step, &replay_line(&save_action), &save_evidence, &observation, height as f32);
                 if !notes.is_empty() { eprintln!("AI harness evidence: {}", notes.join(" ")); }
                 agent_report.steps.push(StepRecord { step, task: tasks[task_idx].clone(), screen_hash: current_fingerprint.clone(), tree_empty: tree.is_empty(), action: replay_line(&save_action) });
+                {
+                    let mut event = RecordingEvent::new("action_executed",
+                        format!("deterministic primary submit tap {label:?} at {x},{y}"));
+                    event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                    event.action = replay_line(&save_action);
+                    event.tool = replay_line(&save_action);
+                    event.x = Some(x as f32); event.y = Some(y as f32);
+                    event.width = width.max(0) as usize; event.height = height.max(0) as usize;
+                    event.template = observation.template.clone();
+                    event.fingerprint = current_fingerprint.clone();
+                    event.screen_kind = observation.kind.as_str().to_string();
+                    if let Some(rec) = recorder.as_mut() { rec.replay_line(&replay_line(&save_action)); }
+                    rec_event!(event);
+                }
                 memory.record("action", &format!("deterministic primary submit tap {label:?} at {x},{y}"));
                 harness.last_action_result = format!("deterministic submit hint tapped {label:?} at {x},{y}; verify outcome next capture, do not submit or entry-tap again");
                 executed += 1;
@@ -2632,6 +2982,17 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                     eprintln!("AI deterministic open: label={label:?} selector tap {x},{y} ({why}); no LLM call");
                     push_event(&controls, "thinking", &format!("Deterministic open: tapping launcher selector for {label} at {x},{y} ({why}), no LLM call"));
                     push_event(&controls, "tool", &format!("tap {x},{y}"));
+                    {
+                        let mut event = RecordingEvent::new("action_executed",
+                            format!("deterministic launcher selector tap {label:?} at {x},{y} ({why})"));
+                        event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                        event.action = replay_line(&Action::Tap(x as f32, y as f32));
+                        event.tool = event.action.clone();
+                        event.x = Some(x as f32); event.y = Some(y as f32);
+                        event.width = width.max(0) as usize; event.height = height.max(0) as usize;
+                        if let Some(rec) = recorder.as_mut() { rec.replay_line(&event.action.clone()); }
+                        rec_event!(event);
+                    }
                     execute_controlled(m, &Action::Tap(x as f32, y as f32), settle, Some(&controls))?;
                     let loading = wait_loading_settled(m, settle, &view_buffer, config);
                     let evidence = format!("Opened {label} deterministically by launcher selector tap {x},{y} ({why}); foreground {:?}; {loading}", signal(config).foreground());
@@ -2714,6 +3075,15 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
         let consent = config.consent_remote_screenshots;
         let budget = ai_http::ChatBudget::new(config.llm_timeout_secs, config.llm_retries);
         let mut options = ai_http::ChatOptions::new(config.llm_max_tokens, config.reasoning_effort.clone()); options.verbose = config.llm_verbose;
+        {
+            let mut event = RecordingEvent::new("llm_waiting",
+                format!("model={} budget={}s attempts={} image={}", config.model, config.llm_timeout_secs, config.llm_retries, image_kind));
+            event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+            event.template = observation.template.clone();
+            event.fingerprint = current_fingerprint.clone();
+            event.screen_kind = observation.kind.as_str().to_string();
+            rec_event!(event);
+        }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || { let result = ai_http::chat_with_options(&endpoint, &model, key.as_deref(), &request, vision, consent, budget, &options); let _ = tx.send(result); });
         set_run_state(&controls, "waiting_llm", &format!("Waiting for LLM ({})", config.model));
@@ -2738,6 +3108,8 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                 write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
                 push_event(&controls, "thinking", &format!("{summary}. Ask user: check provider/model or rerun with --ai-llm-timeout."));
+                { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+                rec_finish!(false, &summary);
                 return Err(summary);
             }
             check_stop(&controls)?;
@@ -2782,6 +3154,13 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                         eprintln!("{summary}");
                         set_status(&controls, &summary);
                         set_run_state(&controls, "blocked_network", &summary);
+                        {
+                            let mut event = RecordingEvent::new("blocked_network", summary.clone());
+                            event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                            event.template = observation.template.clone();
+                            event.fingerprint = current_fingerprint.clone();
+                            rec_event!(event);
+                        }
                         push_event(&controls, "thinking", &format!("{summary}. Retry now / Resume / Stop in the panel, or rerun the same goal / --ai-resume to resume from checkpoint."));
                         agent_report.summary = summary.clone();
                         agent_report.harness = harness.to_json();
@@ -2789,6 +3168,9 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                         write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
                         if !can_retry {
                             eprintln!("AI blocked_network: network retries exhausted (rounds {network_round}, waited {network_waited_secs}s); checkpoint kept at {} for same-goal / --ai-resume resume", checkpoint_file.display());
+                            rec_finish!(false, &summary);
+                            { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+                            rec_finish!(false, &summary);
                             return Err(summary);
                         }
                         controls.retry.store(false, Ordering::Relaxed);
@@ -2816,6 +3198,12 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                         controls.retry.store(false, Ordering::Relaxed);
                         set_run_state(&controls, "running", "Retrying network step: recapture + checker first, no repeated action");
                         eprintln!("AI blocked_network: retrying same step {step} task {}/{}; recapture + checker first, LLM only if still not proven", task_idx + 1, tasks.len());
+                        {
+                            let mut event = RecordingEvent::new("llm_retry",
+                                format!("retrying same step {step}; recapture + checker first"));
+                            event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+                            rec_event!(event);
+                        }
                         continue 'step_loop;
                     }
                     let summary = format!("AI step {step} task {}/{} {} failed: {e} (model={} endpoint={} llm_budget={}s max_attempts={})", task_idx + 1, tasks.len(), tasks[task_idx], config.model, config.endpoint, config.llm_timeout_secs, config.llm_retries);
@@ -2827,12 +3215,16 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                     memory.record("bug", &format!("goal={goal} {summary}"));
                     agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                     write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                    { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+                    rec_finish!(false, &summary);
                     return Err(summary);
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     let summary = format!("AI step {step} task {}/{} {} failed: LLM worker channel disconnected (model={} endpoint={} llm_budget={}s)", task_idx + 1, tasks.len(), tasks[task_idx], config.model, config.endpoint, config.llm_timeout_secs);
                     write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                    { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+                    rec_finish!(false, &summary);
                     return Err(summary);
                 }
             }
@@ -2892,6 +3284,8 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 push_harness(&controls, &harness);
                 agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                 write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+                rec_finish!(false, &summary);
                 return Err(summary);
             }
             harness.last_action_result = format!("blocked by loop breaker: {reason}; choose a different action for the active task or done with observed evidence");
@@ -2900,6 +3294,30 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             step += 1; continue;
         }
         push_event(&controls, "tool", &replay_line(&action));
+        {
+            let (ax, ay, ax2, ay2) = match &action {
+                Action::Tap(x, y) | Action::LongPress(x, y, _) => (Some(*x), Some(*y), None, None),
+                Action::Swipe(x1, y1, x2, y2, _) => (Some(*x1), Some(*y1), Some(*x2), Some(*y2)),
+                Action::Batch(actions) => match actions.first() {
+                    Some(Action::Tap(x, y)) | Some(Action::LongPress(x, y, _)) => (Some(*x), Some(*y), None, None),
+                    Some(Action::Swipe(x1, y1, x2, y2, _)) => (Some(*x1), Some(*y1), Some(*x2), Some(*y2)),
+                    _ => (None, None, None, None),
+                },
+                _ => (None, None, None, None),
+            };
+            let mut event = RecordingEvent::new("action_executed", replay_line(&action));
+            event.step = step; event.task_idx = task_idx; event.task = tasks[task_idx].clone();
+            event.action = replay_line(&action);
+            event.tool = replay_line(&action);
+            event.thinking = response.reasoning.chars().take(600).collect();
+            event.x = ax; event.y = ay; event.x2 = ax2; event.y2 = ay2;
+            event.width = width.max(0) as usize; event.height = height.max(0) as usize;
+            event.template = observation.template.clone();
+            event.fingerprint = current_fingerprint.clone();
+            event.screen_kind = observation.kind.as_str().to_string();
+            if let Some(rec) = recorder.as_mut() { rec.replay_line(&replay_line(&action)); }
+            rec_event!(event);
+        }
         if matches!(action, Action::AssertText(_) | Action::AssertElement(_) | Action::AssertGone(_)) {
             // Assertions are host-checked against this capture (tree + OCR,
             // forcing OCR when tree text cannot settle it). Pass is task
@@ -2968,6 +3386,8 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 push_harness(&controls, &harness);
                 agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                 write_report(config, false, &summary, executed + 1, start.elapsed().as_millis() as u64, assertions.clone());
+                { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+                rec_finish!(false, &summary);
                 return Err(summary);
             }
             harness.last_action_result = if passed {
@@ -3026,6 +3446,8 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                     push_harness(&controls, &harness);
                     agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                     write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                    { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+                    rec_finish!(false, &summary);
                     return Err(summary);
                 }
                 harness.last_action_result = format!("done rejected: {reason}; perform the active task with real actions, do not output done until the checker sees evidence");
@@ -3102,6 +3524,8 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                     if start.elapsed() >= timeout {
                         let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (see AI LLM logs above)", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx]);
                         write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                        { let mut event = RecordingEvent::new(if summary.contains("blocked") { "task_blocked" } else { "task_failed" }, summary.clone()); event.step = step; event.task_idx = task_idx; event.task = tasks.get(task_idx).cloned().unwrap_or_default(); rec_event!(event); }
+                        rec_finish!(false, &summary);
                         return Err(summary);
                     }
                     if controls.pause.load(Ordering::Relaxed) {
@@ -3156,6 +3580,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
             write_report(config, true, &summary, executed, start.elapsed().as_millis() as u64, Vec::new());
             let _ = std::fs::remove_file(&state_path); let _ = std::fs::remove_file(&checkpoint_file);
+            rec_finish!(true, &summary);
             println!("PASS: {summary}");
             return Ok(());
         }
@@ -3270,6 +3695,7 @@ struct Explorer {
     memory: Memory,
     ocr_warned: bool,
     started: Instant,
+    recorder: Option<Recorder>,
 }
 
 impl Explorer {
@@ -3281,6 +3707,14 @@ impl Explorer {
             ai_http::json_string(&self.graph.coverage().summary()),
         );
         self.graph.events.push(line);
+        if let Some(rec) = self.recorder.as_mut() {
+            let mut event = RecordingEvent::new(&format!("explore_{kind}"), text.to_string());
+            event.step = self.graph.actions;
+            event.task = self.graph.label.clone();
+            event.title = self.graph.current_node.clone();
+            rec.event(event);
+            push_event(controls, "recording", &rec.status_line());
+        }
         push_event(&controls, "explore", &format!("{kind}: {text}"));
         set_status(controls, &format!("explore {} | {}", self.graph.label, self.graph.coverage().summary()));
     }
@@ -4086,6 +4520,8 @@ fn run_explore_inner(m: &mut Machine, label: &str, config: &Config, settle: &mut
         memory: Memory::load(config.memory.clone()),
         ocr_warned: false,
         started: Instant::now(),
+        recorder: Recorder::create_at(config.recording.clone(), "explore",
+            &format!("Explore {label}"), dir.join("recording")),
     };
     std::env::set_var("TINYDROID_EXPLORE_STATE", dir.join("state.txt"));
     ex.persist();
@@ -4345,6 +4781,10 @@ fn run_explore_inner(m: &mut Machine, label: &str, config: &Config, settle: &mut
         label, ex.graph.stop_reason, cov.summary(), dir.display(), dir.display());
     let summary = ex.graph.summary.clone();
     ex.event(&controls, "done", &summary);
+    if let Some(rec) = ex.recorder.as_mut() {
+        rec.finish(true, &summary);
+        push_event(&controls, "recording", &rec.status_line());
+    }
     ex.persist();
     if settings.memory {
         ex.memory.record_app_run(&dir.to_string_lossy(), &ex.app_key.clone(), label,
