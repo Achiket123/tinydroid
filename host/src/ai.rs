@@ -175,6 +175,25 @@ fn signal(config: &Config) -> RunSignal {
     config.run_signal.as_ref().map(|s| s.lock().unwrap().clone()).unwrap_or_default()
 }
 
+/// Panel-visible run state. The serve sidebar renders buttons from this,
+/// never from guessing: idle/running/waiting_llm/waiting_answer/pausing/
+/// paused/stopping/stopped/completed/failed.
+#[derive(Clone, Debug)]
+pub struct ControlState {
+    pub run_state: String,
+    pub goal: String,
+    pub question: Option<String>,
+    pub message: String,
+}
+impl Default for ControlState {
+    fn default() -> Self { ControlState { run_state: "idle".into(), goal: String::new(), question: None, message: "No active run".into() } }
+}
+impl ControlState {
+    fn active(&self) -> bool {
+        matches!(self.run_state.as_str(), "running" | "waiting_llm" | "waiting_answer" | "pausing" | "paused" | "stopping")
+    }
+}
+
 #[derive(Clone)]
 pub struct Controls {
     pub stop: Arc<AtomicBool>,
@@ -182,18 +201,154 @@ pub struct Controls {
     pub answer: Arc<Mutex<Option<String>>>,
     pub status: Arc<Mutex<String>>,
     pub events: Arc<Mutex<Vec<String>>>,
+    pub state: Arc<Mutex<ControlState>>,
 }
 
 impl Default for Controls {
     fn default() -> Self {
-        Controls { stop: Arc::new(AtomicBool::new(false)), pause: Arc::new(AtomicBool::new(false)), answer: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(String::new())), events: Arc::new(Mutex::new(Vec::new())) }
+        Controls { stop: Arc::new(AtomicBool::new(false)), pause: Arc::new(AtomicBool::new(false)), answer: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(String::new())), events: Arc::new(Mutex::new(Vec::new())), state: Arc::new(Mutex::new(ControlState::default())) }
     }
 }
 
-pub fn stop(controls: &Controls) { controls.stop.store(true, Ordering::Relaxed); }
-pub fn pause(controls: &Controls) { controls.pause.store(true, Ordering::Relaxed); }
-pub fn resume(controls: &Controls) { controls.pause.store(false, Ordering::Relaxed); }
+/// Structured snapshot for the sidebar: `ai-control {json}`.
+pub fn control_snapshot(controls: &Controls) -> String {
+    let st = controls.state.lock().unwrap().clone();
+    format!("{{\"state\":{},\"goal\":{},\"question\":{},\"message\":{},\"paused\":{},\"stopped\":{},\"waiting_answer\":{}}}",
+        ai_http::json_string(&st.run_state), ai_http::json_string(&st.goal),
+        st.question.as_deref().map(ai_http::json_string).unwrap_or_else(|| "null".into()),
+        ai_http::json_string(&st.message),
+        controls.pause.load(Ordering::Relaxed), controls.stop.load(Ordering::Relaxed),
+        st.question.is_some())
+}
+fn push_control(controls: &Controls) { push_event(controls, "control", &control_snapshot(controls)); }
+pub fn set_run_state(controls: &Controls, run_state: &str, message: &str) {
+    {
+        let mut st = controls.state.lock().unwrap();
+        // A stop request wins over late state updates from the loop.
+        if st.run_state == "stopping" && !matches!(run_state, "stopping" | "stopped" | "failed" | "completed") { return; }
+        st.run_state = run_state.to_string();
+        if !message.is_empty() { st.message = message.to_string(); }
+    }
+    push_control(controls);
+}
+/// Start (or resume after the app-launch re-exec) a run. Stop/pause flags
+/// survive the re-exec through the environment, so pressing Stop just
+/// before an app switch is not silently forgotten by the next process.
+pub fn begin_run(controls: &Controls, goal: &str, resume: bool) {
+    let stop = resume && std::env::var("TINYDROID_AI_STOP").is_ok_and(|v| v == "1");
+    let pause = resume && std::env::var("TINYDROID_AI_PAUSE").is_ok_and(|v| v == "1");
+    if !resume {
+        std::env::remove_var("TINYDROID_AI_STOP");
+        std::env::remove_var("TINYDROID_AI_PAUSE");
+    }
+    controls.stop.store(stop, Ordering::Relaxed);
+    controls.pause.store(pause, Ordering::Relaxed);
+    *controls.answer.lock().unwrap() = None;
+    {
+        let mut st = controls.state.lock().unwrap();
+        st.goal = goal.to_string();
+        st.question = None;
+        st.run_state = if stop { "stopping".into() } else if pause { "paused".into() } else { "running".into() };
+        st.message = if stop { "Stop requested before app switch".into() } else if pause { "Paused".into() } else { "Running".into() };
+    }
+    push_event(controls, "goal", goal);
+    push_control(controls);
+}
+pub fn finish_run(controls: &Controls, ok: bool, summary: &str) {
+    let stopped = controls.stop.load(Ordering::Relaxed) || summary == "AI run stopped";
+    controls.pause.store(false, Ordering::Relaxed);
+    {
+        let mut st = controls.state.lock().unwrap();
+        st.question = None;
+        st.run_state = if stopped { "stopped".into() } else if ok { "completed".into() } else { "failed".into() };
+        st.message = summary.chars().take(300).collect();
+    }
+    std::env::remove_var("TINYDROID_AI_STOP");
+    std::env::remove_var("TINYDROID_AI_PAUSE");
+    push_control(controls);
+}
+fn ack(controls: &Controls, action: &str, accepted: bool, message: &str) -> String {
+    let st = controls.state.lock().unwrap().clone();
+    eprintln!("AI control: {action} accepted={accepted} state={} message={message:?}", st.run_state);
+    format!("{{\"action\":{},\"accepted\":{},\"state\":{},\"message\":{}}}",
+        ai_http::json_string(action), accepted, ai_http::json_string(&st.run_state), ai_http::json_string(message))
+}
+/// Panel button handlers. Each returns an ack JSON the serve layer
+/// broadcasts to every viewer, so a click is never silent: accepted, or
+/// rejected with the reason (no active run, no question waiting, ...).
+pub fn request_pause(controls: &Controls) -> String {
+    let (active, state) = { let st = controls.state.lock().unwrap(); (st.active(), st.run_state.clone()) };
+    if !active { return ack(controls, "pause", false, "No active run to pause"); }
+    if controls.pause.load(Ordering::Relaxed) { return ack(controls, "pause", true, "Already paused"); }
+    controls.pause.store(true, Ordering::Relaxed);
+    std::env::set_var("TINYDROID_AI_PAUSE", "1");
+    let msg = if state == "waiting_llm" { "Pausing after the current LLM request" } else { "Pause requested; takes effect at the next safe point" };
+    set_run_state(controls, "pausing", msg);
+    ack(controls, "pause", true, msg)
+}
+pub fn request_resume(controls: &Controls) -> String {
+    let active = controls.state.lock().unwrap().active();
+    if !active { return ack(controls, "resume", false, "No active run to resume"); }
+    if !controls.pause.load(Ordering::Relaxed) { return ack(controls, "resume", true, "Run is not paused"); }
+    controls.pause.store(false, Ordering::Relaxed);
+    std::env::remove_var("TINYDROID_AI_PAUSE");
+    set_run_state(controls, "running", "Resumed");
+    ack(controls, "resume", true, "Resumed")
+}
+pub fn request_stop(controls: &Controls) -> String {
+    let active = controls.state.lock().unwrap().active();
+    if !active { return ack(controls, "stop", false, "No active run to stop"); }
+    controls.stop.store(true, Ordering::Relaxed);
+    controls.pause.store(false, Ordering::Relaxed);
+    std::env::set_var("TINYDROID_AI_STOP", "1");
+    std::env::remove_var("TINYDROID_AI_PAUSE");
+    set_run_state(controls, "stopping", "Stop requested; finishing the current safe point, no further actions");
+    ack(controls, "stop", true, "Stop requested")
+}
+pub fn request_answer(controls: &Controls, text: &str) -> String {
+    if text.trim().is_empty() { return ack(controls, "answer", false, "Answer is empty"); }
+    let waiting = controls.state.lock().unwrap().question.is_some();
+    if !waiting { return ack(controls, "answer", false, "No question is waiting for an answer"); }
+    *controls.answer.lock().unwrap() = Some(text.trim().to_string());
+    ack(controls, "answer", true, "Answer sent")
+}
+pub fn stop(controls: &Controls) { let _ = request_stop(controls); }
+pub fn pause(controls: &Controls) { let _ = request_pause(controls); }
+pub fn resume(controls: &Controls) { let _ = request_resume(controls); }
 pub fn answer(controls: &Controls, text: &str) { *controls.answer.lock().unwrap() = Some(text.to_string()); }
+pub fn set_question(controls: &Controls, question: Option<&str>) {
+    {
+        let mut st = controls.state.lock().unwrap();
+        st.question = question.map(|q| q.to_string());
+        if question.is_some() && st.run_state != "stopping" {
+            st.run_state = "waiting_answer".into();
+            st.message = "Waiting for your answer".into();
+        } else if question.is_none() && st.run_state == "waiting_answer" {
+            st.run_state = "running".into();
+            st.message = "Running".into();
+        }
+    }
+    push_control(controls);
+}
+pub fn check_stop(controls: &Controls) -> Result<(), String> {
+    if controls.stop.load(Ordering::Relaxed) { Err("AI run stopped".into()) } else { Ok(()) }
+}
+/// Pause gate used at every safe point: step start, before an LLM call,
+/// between batch sub-actions, inside the watcher/LLM/ask waits. While
+/// paused the serve pump keeps running through `settle`, so Resume/Stop
+/// clicks are received and acked immediately.
+pub fn wait_if_paused(m: &mut Machine, settle: &mut impl FnMut(&mut Machine, u64, bool), controls: &Controls) -> Result<(), String> {
+    check_stop(controls)?;
+    if !controls.pause.load(Ordering::Relaxed) { return Ok(()); }
+    set_run_state(controls, "paused", "Paused");
+    set_status(controls, "paused from panel");
+    while controls.pause.load(Ordering::Relaxed) {
+        settle(m, 100, false);
+        check_stop(controls)?;
+    }
+    set_run_state(controls, "running", "Resumed");
+    Ok(())
+}
 fn take_answer(controls: &Controls) -> Option<String> {
     controls.answer.lock().unwrap().take().filter(|answer| !answer.trim().is_empty())
 }
@@ -203,7 +358,7 @@ pub fn status(controls: &Controls) -> String { controls.status.lock().unwrap().c
 /// Live panel events: "thinking ..." / "tool ..." lines drained by serve.rs.
 pub fn push_event(controls: &Controls, kind: &str, text: &str) {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let cap = if kind == "harness" || kind == "tasks" { 4000 } else { 600 };
+    let cap = if kind == "harness-json" { 16000 } else if matches!(kind, "harness" | "tasks" | "control" | "goal") { 4000 } else { 600 };
     let flat: String = flat.chars().take(cap).collect();
     if flat.is_empty() { return; }
     eprintln!("AI {kind}: {flat}");
@@ -212,6 +367,13 @@ pub fn push_event(controls: &Controls, kind: &str, text: &str) {
     let excess = events.len().saturating_sub(50); if excess > 0 { events.drain(..excess); }
 }
 pub fn drain_events(controls: &Controls) -> Vec<String> { std::mem::take(&mut *controls.events.lock().unwrap()) }
+/// Harness panel updates: structured JSON for the sidebar checklist plus
+/// the legacy text lines (console/other viewers keep working).
+pub fn push_harness(controls: &Controls, harness: &Harness) {
+    push_event(controls, "harness-json", &harness.panel_json());
+    push_event(controls, "harness", &harness.panel_text());
+    push_event(controls, "tasks", &harness.checklist_text());
+}
 pub fn shared_controls() -> &'static Controls { SHARED_CONTROLS.get_or_init(Controls::default) }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -449,13 +611,27 @@ fn clamp(x: f32, y: f32, m: &Machine) -> (f32, f32) {
 }
 
 pub fn execute(m: &mut Machine, action: &Action, settle: &mut impl FnMut(&mut Machine, u64, bool)) -> Result<Option<String>, String> {
+    execute_controlled(m, action, settle, None)
+}
+/// `controls` gates batch sub-actions and long waits on panel pause/stop,
+/// so Pause/Stop during a form-filling batch takes effect between fields
+/// instead of after the whole batch (or never visibly).
+pub fn execute_controlled(m: &mut Machine, action: &Action, settle: &mut impl FnMut(&mut Machine, u64, bool), controls: Option<&Controls>) -> Result<Option<String>, String> {
     match action {
         Action::Tap(x, y) => { let (x, y) = clamp(*x, *y, m); let mut r = m.robot()?; r.touch(0, x, y); drop(r); settle(m, 60, false); let mut r = m.robot()?; r.touch(1, x, y); settle(m, 300, false); }
         Action::LongPress(x, y, ms) => { let (x, y) = clamp(*x, *y, m); let mut r = m.robot()?; r.touch(0, x, y); drop(r); settle(m, (*ms).min(10_000), false); let mut r = m.robot()?; r.touch(1, x, y); settle(m, 300, false); }
         Action::Swipe(x1, y1, x2, y2, ms) => { let (x1, y1) = clamp(*x1, *y1, m); let (x2, y2) = clamp(*x2, *y2, m); let n = ((*ms).max(50) / 16).clamp(1, 400) as i32; let mut r = m.robot()?; r.touch(0, x1, y1); drop(r); for k in 1..=n { settle(m, 16, false); let t = k as f32 / n as f32; let mut r = m.robot()?; r.touch(2, x1 + (x2-x1)*t, y1+(y2-y1)*t); } let mut r = m.robot()?; r.touch(1, x2, y2); settle(m, 300, false); }
         Action::Type(text) => { let mut r = m.robot()?; r.text(text); settle(m, 100, false); }
         Action::Key(code) => { let mut r = m.robot()?; r.key(0, *code); r.key(1, *code); settle(m, 100, false); }
-        Action::Wait(ms) => settle(m, (*ms).min(10_000), false),
+        Action::Wait(ms) => {
+            let mut left = (*ms).min(10_000);
+            while left > 0 {
+                if let Some(c) = controls { wait_if_paused(m, settle, c)?; }
+                let chunk = left.min(100);
+                settle(m, chunk, false);
+                left -= chunk;
+            }
+        }
         Action::Done(summary) => return Ok(Some(format!("Done: {summary}"))),
         Action::AskUser(question) => return Ok(Some(format!("Ask user: {question}"))),
         // Assertions are checked by the caller against the current capture
@@ -467,9 +643,10 @@ pub fn execute(m: &mut Machine, action: &Action, settle: &mut impl FnMut(&mut Ma
             // sub-action in order with a short settle so fields/keyboard/
             // animations keep up; the outer loop then screenshots + verifies.
             for (i, sub) in actions.iter().enumerate() {
+                if let Some(c) = controls { wait_if_paused(m, settle, c)?; }
                 if i > 0 { settle(m, 500, false); }
                 eprintln!("AI batch {}/{}: {}", i + 1, actions.len(), replay_line(sub));
-                if let Some(result) = execute(m, sub, settle)? { return Ok(Some(result)); }
+                if let Some(result) = execute_controlled(m, sub, settle, controls)? { return Ok(Some(result)); }
             }
         }
     }
@@ -1149,6 +1326,14 @@ fn capture_screenshot_timeout(m: &mut Machine, settle: &mut impl FnMut(&mut Mach
     let mut stable_since: Option<Instant> = None;
     let mut last_log = 0u64;
     let mut pixels = loop {
+        // Panel pause/stop also gates the watcher: a paused run must not
+        // keep sampling/sending frames, and Stop must not wait out the
+        // capture timeout. Deadlines restart after a pause.
+        if config.controls.pause.load(Ordering::Relaxed) || config.controls.stop.load(Ordering::Relaxed) {
+            wait_if_paused(m, settle, &config.controls)?;
+            prev_sig = None;
+            stable_since = None;
+        }
         attempts += 1;
         match m.grab() {
             Some(p) if !p.is_empty() => {
@@ -1516,6 +1701,15 @@ fn launch_package_deterministic(m: &mut Machine, settle: &mut impl FnMut(&mut Ma
 
 pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: Rc<RefCell<String>>) -> Result<(), String> {
     if goal.is_empty() { return Err("ai requires a goal".into()); }
+    begin_run(&config.controls, goal, config.resume);
+    let result = run_inner(m, goal, config, settle, view_buffer);
+    match &result {
+        Ok(()) => finish_run(&config.controls, true, "AI run completed"),
+        Err(e) => finish_run(&config.controls, false, e),
+    }
+    result
+}
+fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: Rc<RefCell<String>>) -> Result<(), String> {
     let controls = config.controls.clone();
     if let Some(path) = &config.replay {
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read AI replay {path}: {e}"))?;
@@ -1649,8 +1843,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     let mut task_idx = harness.active.min(tasks.len().saturating_sub(1));
     eprintln!("AI harness: test_value={record_name:?} planned {} sequential task(s), active {}/{}", tasks.len(), task_idx + 1, tasks.len());
     for line in harness.checklist_text().lines() { eprintln!("AI harness checklist: {line}"); }
-    push_event(&controls, "harness", &harness.panel_text());
-    push_event(&controls, "tasks", &harness.checklist_text());
+    push_harness(&controls, &harness);
     if resumed.is_none() {
         memory.record("goal", goal);
         for (i, task) in harness.tasks.iter().enumerate() { memory.record("task", &format!("{}/{} {} preconditions={:?} checks={}", i + 1, tasks.len(), task.title, task.preconditions, task.check_lines().join("; "))); }
@@ -1705,8 +1898,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             memory.record("task", &format!("task {}/{} {} passed harness checker: {evidence}", task_idx + 1, tasks.len(), tasks[task_idx]));
             set_status(&controls, &format!("task {}/{} done harness checker: {evidence}", task_idx + 1, tasks.len()));
             push_event(&controls, "tool", &format!("done task {}/{}: {evidence}", task_idx + 1, tasks.len()));
-            push_event(&controls, "harness", &harness.panel_text());
-            push_event(&controls, "tasks", &harness.checklist_text());
+            push_harness(&controls, &harness);
             if harness.all_passed() {
                 agent_report.passed = true;
                 agent_report.summary = evidence.clone();
@@ -1740,8 +1932,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             memory.record("action", &evidence);
             set_status(&controls, &format!("task {}/{} done deterministic: {evidence}", task_idx + 1, tasks.len()));
             push_event(&controls, "tool", &format!("done task {}/{}: {evidence}", task_idx + 1, tasks.len()));
-            push_event(&controls, "harness", &harness.panel_text());
-            push_event(&controls, "tasks", &harness.checklist_text());
+            push_harness(&controls, &harness);
             if harness.all_passed() {
                 agent_report.passed = true;
                 agent_report.summary = evidence.clone();
@@ -1790,8 +1981,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     }
 
     for step in first_step..=config.max_steps {
-        if controls.stop.load(Ordering::Relaxed) { let summary = "AI run stopped"; write_report(config, false, summary, executed, start.elapsed().as_millis() as u64, vec![summary.into()]); return Err(summary.into()); }
-        while controls.pause.load(Ordering::Relaxed) { settle(m, 100, false); if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); } }
+        if let Err(summary) = wait_if_paused(m, settle, &controls) { write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); return Err(summary); }
         if start.elapsed() >= timeout { let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (see AI LLM logs above)", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx]); write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); return Err(summary); }
         let tree = capture_tree(m, settle, &view_buffer);
         let tree_fp = tree_fingerprint(&tree);
@@ -1968,8 +2158,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 eprintln!("AI harness ledger: {}", entry.line());
                 memory.record("transition", &format!("harness ledger {}", entry.line()));
             }
-            push_event(&controls, "harness", &harness.panel_text());
-            push_event(&controls, "tasks", &harness.checklist_text());
+            push_harness(&controls, &harness);
             match outcome.passed_evidence {
                 Some(evidence) => {
                     eprintln!("AI harness checker: {evidence} -> task {}/{} passed, sequential gate advances without LLM done", task_idx + 1, tasks.len());
@@ -1988,7 +2177,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             agent_report.harness = harness.to_json();
             agent_report.assertions.push((tasks[task_idx].clone(), false));
             memory.record("bug", &format!("goal={goal} {summary}"));
-            push_event(&controls, "harness", &harness.panel_text());
+            push_harness(&controls, &harness);
             agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
             write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
             return Err(summary);
@@ -2014,7 +2203,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 executed += 1;
                 task_actions += 1;
                 save_state!(step + 1);
-                execute(m, &save_action, settle)?;
+                execute_controlled(m, &save_action, settle, Some(&controls))?;
                 continue;
             }
         }
@@ -2028,7 +2217,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                     eprintln!("AI deterministic open: label={label:?} selector tap {x},{y} ({why}); no LLM call");
                     push_event(&controls, "thinking", &format!("Deterministic open: tapping launcher selector for {label} at {x},{y} ({why}), no LLM call"));
                     push_event(&controls, "tool", &format!("tap {x},{y}"));
-                    execute(m, &Action::Tap(x as f32, y as f32), settle)?;
+                    execute_controlled(m, &Action::Tap(x as f32, y as f32), settle, Some(&controls))?;
                     let loading = wait_loading_settled(m, settle, &view_buffer, config);
                     let evidence = format!("Opened {label} deterministically by launcher selector tap {x},{y} ({why}); foreground {:?}; {loading}", signal(config).foreground());
                     eprintln!("AI deterministic open done: {evidence}");
@@ -2064,7 +2253,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             if !wait.is_zero() {
                 eprintln!("AI pacing: waiting {:.1}s before next LLM request (rate-limit budget)", wait.as_secs_f64());
                 let until = Instant::now() + wait;
-                while Instant::now() < until && !controls.stop.load(Ordering::Relaxed) { settle(m, 100, false); }
+                while Instant::now() < until { wait_if_paused(m, settle, &controls)?; settle(m, 100, false); }
             }
         }
         last_llm = Some(Instant::now());
@@ -2078,6 +2267,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         let mut options = ai_http::ChatOptions::new(config.llm_max_tokens, config.reasoning_effort.clone()); options.verbose = config.llm_verbose;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || { let result = ai_http::chat_with_options(&endpoint, &model, key.as_deref(), &request, vision, consent, budget, &options); let _ = tx.send(result); });
+        set_run_state(&controls, "waiting_llm", &format!("Waiting for LLM ({})", config.model));
         let wait_started = Instant::now();
         let mut last_wait_log = 0u64;
         let response = loop {
@@ -2101,8 +2291,12 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 push_event(&controls, "thinking", &format!("{summary}. Ask user: check provider/model or rerun with --ai-llm-timeout."));
                 return Err(summary);
             }
-            if controls.stop.load(Ordering::Relaxed) { return Err("AI run stopped".into()); }
-            while controls.pause.load(Ordering::Relaxed) { settle(m, 100, false); }
+            check_stop(&controls)?;
+            if controls.pause.load(Ordering::Relaxed) {
+                // Hold the reply until Resume; Stop still wins inside the gate.
+                wait_if_paused(m, settle, &controls)?;
+                set_run_state(&controls, "waiting_llm", &format!("Waiting for LLM ({})", config.model));
+            }
             match rx.try_recv() {
                 Ok(Ok(response)) => break response,
                 Ok(Err(e)) => {
@@ -2127,6 +2321,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             settle(m, 50, false);
         };
         response };
+        set_run_state(&controls, "running", "Running");
         if !response.reasoning.trim().is_empty() { push_event(&controls, "thinking", &response.reasoning); }
         // Empty/null content with a tool call inside reasoning still counts.
         let response_text = if response.content.trim().is_empty() {
@@ -2176,7 +2371,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 agent_report.harness = harness.to_json();
                 agent_report.assertions.push((tasks[task_idx].clone(), false));
                 memory.record("bug", &format!("goal={goal} {summary}"));
-                push_event(&controls, "harness", &harness.panel_text());
+                push_harness(&controls, &harness);
                 agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                 write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
                 return Err(summary);
@@ -2252,7 +2447,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                 agent_report.summary = summary.clone();
                 agent_report.harness = harness.to_json();
                 memory.record("bug", &format!("goal={goal} {summary}"));
-                push_event(&controls, "harness", &harness.panel_text());
+                push_harness(&controls, &harness);
                 agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                 write_report(config, false, &summary, executed + 1, start.elapsed().as_millis() as u64, assertions.clone());
                 return Err(summary);
@@ -2310,7 +2505,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                     agent_report.harness = harness.to_json();
                     agent_report.assertions.push((tasks[task_idx].clone(), false));
                     memory.record("bug", &format!("goal={goal} {summary}"));
-                    push_event(&controls, "harness", &harness.panel_text());
+                    push_harness(&controls, &harness);
                     agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                     write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
                     return Err(summary);
@@ -2346,7 +2541,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
         // If this action Opens another app, become_ re-execs the process;
         // the next process resumes at step+1 on the same task from here.
         save_state!(step + 1);
-        let executed_result = execute(m, &action, settle)?;
+        let executed_result = execute_controlled(m, &action, settle, Some(&controls))?;
         if executed_result.is_none() && config.watcher_enabled {
             // No fixed settle: the watcher samples frames at the next
             // capture and waits until the screen is actually stable.
@@ -2355,12 +2550,14 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             // Let the app finish animating/loading before the next screenshot.
             set_status(&controls, &format!("settling {}s after action", config.settle_secs));
             let until = Instant::now() + Duration::from_secs(config.settle_secs.min(30));
-            while Instant::now() < until && !controls.stop.load(Ordering::Relaxed) { settle(m, 100, false); }
+            while Instant::now() < until { wait_if_paused(m, settle, &controls)?; settle(m, 100, false); }
         }
         if let Some(result) = executed_result {
             println!("{result}");
             if let Action::AskUser(question) = &action {
                 clear_answer(&controls);
+                set_question(&controls, Some(question));
+                push_event(&controls, "question", question);
                 if terminal_answers.is_none() {
                     let (sender, receiver) = mpsc::channel();
                     std::thread::spawn(move || {
@@ -2394,6 +2591,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
                         continue;
                     }
                     if let Some(value) = take_answer(&controls) {
+                        set_question(&controls, None);
                         break value;
                     }
                     let terminal_answer = match terminal_answers.as_ref().map(|receiver| receiver.try_recv()) {
@@ -2432,8 +2630,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
             agent_report.passed = harness.all_passed() && Assertion::Done.check("", true);
             agent_report.summary = summary.clone();
             agent_report.harness = harness.to_json();
-            push_event(&controls, "harness", &harness.panel_text());
-            push_event(&controls, "tasks", &harness.checklist_text());
+            push_harness(&controls, &harness);
             memory.record("run", &format!("goal={goal} passed={} {summary}", agent_report.passed));
             memory.record_proven(goal, &agent_report.steps);
             push_event(&controls, "report", &format!("PASS {} step(s) {} assertion(s): {summary}", agent_report.steps.len(), agent_report.assertions.len()));
@@ -2449,7 +2646,7 @@ pub fn run(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnMut
     harness.fail_active(&summary, true);
     agent_report.summary = summary.clone();
     agent_report.harness = harness.to_json();
-    push_event(&controls, "harness", &harness.panel_text());
+    push_harness(&controls, &harness);
     agent_report.assertions.push((format!("task {}/{} {}", task_idx + 1, tasks.len(), tasks[task_idx]), false));
     memory.record("run", &format!("goal={goal} passed=false {summary}"));
     push_event(&controls, "report", &format!("FAIL {summary}"));
@@ -3320,6 +3517,15 @@ impl Explorer {
 /// otherwise exploration starts on the current screen, tapping the app's
 /// launcher icon first when the label matches one exactly.
 pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: Rc<RefCell<String>>) -> Result<String, String> {
+    begin_run(&config.controls, &format!("Explore {label}"), config.resume);
+    let result = run_explore_inner(m, label, config, settle, view_buffer);
+    match &result {
+        Ok(summary) => finish_run(&config.controls, true, summary),
+        Err(e) => finish_run(&config.controls, false, e),
+    }
+    result
+}
+fn run_explore_inner(m: &mut Machine, label: &str, config: &Config, settle: &mut impl FnMut(&mut Machine, u64, bool), view_buffer: Rc<RefCell<String>>) -> Result<String, String> {
     let label = if label.trim().is_empty() { "app" } else { label.trim() };
     let controls = config.controls.clone();
     let settings = config.explore.clone().clamped();
@@ -3498,8 +3704,10 @@ pub fn run_explore(m: &mut Machine, label: &str, config: &Config, settle: &mut i
             ex.event(&controls, "stop", "stop_reason=stopped_panel");
             break;
         }
-        while controls.pause.load(Ordering::Relaxed) && !controls.stop.load(Ordering::Relaxed) {
-            settle(m, 250, false);
+        if wait_if_paused(m, settle, &controls).is_err() {
+            ex.graph.stop_reason = StopReason::StoppedPanel.as_str().into();
+            ex.event(&controls, "stop", "stop_reason=stopped_panel");
+            break;
         }
         if Instant::now() >= deadline {
             ex.graph.stop_reason = StopReason::Timeout.as_str().into();
@@ -4017,6 +4225,35 @@ mod tests {
         assert_eq!(consumed.as_deref(), Some("browser answer"));
         // After consume, the Mutex should hold None.
         assert!(take_answer(&controls).is_none());
+    }
+
+    #[test]
+    fn panel_controls_ack_and_transition_state() {
+        let controls = Controls::default();
+        // Idle: every button acks a rejection instead of doing nothing.
+        assert!(request_pause(&controls).contains("\"accepted\":false"));
+        assert!(request_stop(&controls).contains("No active run"));
+        assert!(request_answer(&controls, "hi").contains("No question"));
+        begin_run(&controls, "test goal", false);
+        assert!(control_snapshot(&controls).contains("\"state\":\"running\""));
+        let ack = request_pause(&controls);
+        assert!(ack.contains("\"accepted\":true") && ack.contains("\"state\":\"pausing\""));
+        assert!(controls.pause.load(Ordering::Relaxed));
+        assert!(request_resume(&controls).contains("Resumed"));
+        assert!(!controls.pause.load(Ordering::Relaxed));
+        set_question(&controls, Some("Continue?"));
+        assert!(control_snapshot(&controls).contains("\"waiting_answer\":true"));
+        assert!(request_answer(&controls, "yes").contains("\"accepted\":true"));
+        assert_eq!(take_answer(&controls).as_deref(), Some("yes"));
+        set_question(&controls, None);
+        assert!(request_stop(&controls).contains("\"state\":\"stopping\""));
+        assert!(check_stop(&controls).is_err());
+        finish_run(&controls, false, "AI run stopped");
+        assert!(control_snapshot(&controls).contains("\"state\":\"stopped\""));
+        // Events carry goal/control for late-joining viewers.
+        let events = drain_events(&controls);
+        assert!(events.iter().any(|e| e.starts_with("goal test goal")));
+        assert!(events.iter().any(|e| e.starts_with("control {")));
     }
 
     #[test]

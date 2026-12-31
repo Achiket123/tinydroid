@@ -38,6 +38,16 @@ is accepted from any tab, and a slow tab skips frames and then gets a full
 refresh instead of disconnecting the others. If a connection does drop, the
 page reconnects with exponential backoff and logs the close code in the
 browser console; the server logs each viewer connect/close with its reason.
+The AI sidebar (408px, collapsible, overlay on narrow windows) shows
+connection/viewer count, run state, goal, a clean task checklist with check
+chips, and Activity/Harness/Explore/Memory/Report tabs. Pause/Resume/Stop
+and the answer box are state-aware: every click gets a server ack broadcast
+to all tabs (`ai-control-ack`), Pause gates the next LLM call, batch
+sub-action, watcher capture and ask-user wait, Stop prevents further
+actions and saves the report, and the answer box only enables while the
+agent is actually waiting for an answer. Phone Back/Home/Keyboard/Rotate/
+Full-screen and the FPS selector ack with a toast instead of failing
+silently when disconnected.
 
 **Browser**: the same runtime as WebAssembly, slower, without a JIT. See [building.md](docs/building.md).
 

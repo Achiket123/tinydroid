@@ -303,6 +303,21 @@ impl Gift {
         Some((n, app))
     }
 }
+/// One panel control message -> ack line to broadcast to every viewer.
+/// Extracted from `pump` so the click->ack path is unit-testable without
+/// a Machine; pump queues the returned line for broadcast.
+fn handle_ai_control(s: &str) -> Option<String> {
+    let (cmd, rest) = s.split_once(' ').unwrap_or((s, ""));
+    let ack = match cmd {
+        "ai-stop" => crate::ai::request_stop(crate::ai::shared_controls()),
+        "ai-pause" => crate::ai::request_pause(crate::ai::shared_controls()),
+        "ai-resume" => crate::ai::request_resume(crate::ai::shared_controls()),
+        "ai-answer" => crate::ai::request_answer(crate::ai::shared_controls(), rest),
+        _ => return None,
+    };
+    Some(format!("ai-control-ack {ack}"))
+}
+
 impl Serve {
     pub fn new(port: u16) -> Result<Serve, String> {
         let l = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| format!("port {port}: {e}"))?;
@@ -391,7 +406,7 @@ impl Serve {
     }
     fn cache_ai(&mut self, line: &str) {
         let Some((kind, _)) = line.split_once(' ') else { return };
-        if !matches!(kind, "ai-goal" | "ai-status" | "ai-harness" | "ai-tasks" | "ai-tool" | "ai-graph" | "ai-report" | "ai-explore") { return; }
+        if !matches!(kind, "ai-goal" | "ai-status" | "ai-harness" | "ai-harness-json" | "ai-tasks" | "ai-tool" | "ai-graph" | "ai-report" | "ai-explore" | "ai-control" | "ai-question") { return; }
         match self.ai_cache.iter_mut().find(|(k, _)| k == kind) {
             Some(slot) => slot.1 = line.to_string(),
             None => self.ai_cache.push((kind.to_string(), line.to_string())),
@@ -481,15 +496,24 @@ impl Serve {
         self.pump_pending();
         for event in crate::ai::drain_events(crate::ai::shared_controls()) {
             self.broadcast(&format!("ai-{event}"));
-            self.broadcast(&format!("ai-transcript {event}"));
+            // Transcript is the activity timeline only. Checklist/control/
+            // goal lines have their own sidebar sections; duplicating them
+            // here was the unreadable raw dump in the old panel.
+            let kind = event.split(' ').next().unwrap_or("");
+            if matches!(kind, "thinking" | "tool" | "explore" | "report" | "graph" | "question" | "text-watcher") {
+                self.broadcast(&format!("ai-transcript {event}"));
+            }
         }
         let ai_status = crate::ai::status(crate::ai::shared_controls());
         if ai_status != self.ai_status && !ai_status.is_empty() {
             self.ai_status = ai_status.clone();
             self.broadcast(&format!("ai-status {ai_status}"));
-            self.broadcast(&format!("ai-transcript {ai_status}"));
         }
         let mut expose = false;
+        // Control acks / viewer-count lines queued during input handling,
+        // broadcast after the client loop so every tab sees the same state.
+        let mut queued: Vec<String> = vec![];
+        let viewers_before = self.clients.len();
         let mut i = 0;
         while i < self.clients.len() {
             let mut c = self.clients.remove(i);
@@ -497,9 +521,15 @@ impl Serve {
             if c.new {
                 c.new = false;
                 c.needs_full = false;
+                // Hello first: the page must show Connected immediately,
+                // not sit on "Connecting" until a mem line that only the
+                // interactive loop sends (never during an AI run).
+                c.send(1, format!("hello {{\"viewers\":{},\"client\":{}}}", self.clients.len(), c.id).as_bytes());
                 c.send(1, format!("fps {}", m.vm.ext.fw.pulse.rate).as_bytes());
+                c.send(1, format!("ai-control {}", crate::ai::control_snapshot(crate::ai::shared_controls())).as_bytes());
                 for (_, line) in &self.ai_cache { c.send(1, line.as_bytes()); }
                 if !self.ai_status.is_empty() { c.send(1, format!("ai-status {}", self.ai_status).as_bytes()); }
+                queued.push(format!("viewers {}", self.clients.len()));
                 expose = true;
             }
             // Heartbeat: ping on a timer, drop a viewer that says nothing back.
@@ -537,17 +567,23 @@ impl Serve {
                         let w: Vec<&str> = s.splitn(2, ' ').collect();
                         let v: Vec<f32> = w.get(1).map_or(vec![], |x| x.split(' ').filter_map(|n| n.parse().ok()).collect());
                         match (w[0], v.len()) {
-                            ("ai-stop", _) => crate::ai::stop(crate::ai::shared_controls()),
-                            ("ai-pause", _) => crate::ai::pause(crate::ai::shared_controls()),
-                            ("ai-resume", _) => crate::ai::resume(crate::ai::shared_controls()),
-                            ("ai-answer", _) => crate::ai::answer(crate::ai::shared_controls(), w.get(1).unwrap_or(&"")),
+                            ("ai-stop" | "ai-pause" | "ai-resume" | "ai-answer", _) => { if let Some(line) = handle_ai_control(&s) { queued.push(line); } }
                             ("file", _) => { let (n, name) = w.get(1).and_then(|x| x.split_once(' ')).unwrap_or(("", "")); c.gift = n.parse().ok().and_then(|n| Gift::new(&self.data, n, name)); }
                             ("done", _) => { let r = c.gift.take().and_then(|g| g.done()); match r { Some((n, true)) => self.open = Some(format!("/data/app/{n}")), r => { tinydroid_core::fw::sysui::toast(&mut m.vm, &r.map_or(tr!("The file can't be copied").into(), |x| tr!("Copied to Downloads: {0}", x.0)), 5000); } } }
                             ("ok", _) => {
                                 c.busy = c.busy.saturating_sub(1);
                                 if c.needs_full && c.busy == 0 { c.needs_full = false; expose = true; }
                             }
-                            ("sound", _) => c.sound = true, ("turn", _) => m.turn(""), ("meter", _) => m.tell("Ltinydroid/Setelan;", "meter(Ljava/lang/String;)V", ""), ("fps", 1) => m.fps(v[0] as u32), ("t", 3) => m.touch(v[0] as i32, v[1], v[2]), ("w", 5) => m.wheel(v[0], v[1], v[2], v[3], v[4] != 0.), ("k", 3) => m.key(v[0] as i32, v[1] as i32, v[2] as i32), ("x", _) => m.text(w.get(1).unwrap_or(&"")), ("c", _) => m.compose(w.get(1).unwrap_or(&"")), _ => {} }
+                            ("sound", _) => c.sound = true,
+                            ("turn", _) => { m.turn(""); c.send(1, b"input-ack Rotate"); }
+                            ("meter", _) => m.tell("Ltinydroid/Setelan;", "meter(Ljava/lang/String;)V", ""),
+                            ("fps", 1) => { m.fps(v[0] as u32); queued.push(format!("fps {}", v[0] as u32)); c.send(1, format!("input-ack FPS {}", if v[0] == 0. { "dynamic".to_string() } else { format!("{}", v[0] as u32) }).as_bytes()); }
+                            ("t", 3) => m.touch(v[0] as i32, v[1], v[2]),
+                            ("w", 5) => m.wheel(v[0], v[1], v[2], v[3], v[4] != 0.),
+                            ("k", 3) => { m.key(v[0] as i32, v[1] as i32, v[2] as i32); if v[0] == 1. { c.send(1, format!("input-ack key {}", v[1] as i32).as_bytes()); } }
+                            ("x", _) => m.text(w.get(1).unwrap_or(&"")),
+                            ("c", _) => m.compose(w.get(1).unwrap_or(&"")),
+                            _ => {} }
                     }
                 }
             }
@@ -557,6 +593,13 @@ impl Serve {
             }
         }
         if expose { m.expose(IRect::new(0, 0, i32::MAX >> 1, i32::MAX >> 1)); }
+        if self.clients.len() < viewers_before { queued.push(format!("viewers {}", self.clients.len())); }
+        for line in queued { self.broadcast(&line); }
+        // Drain control events produced by the ack handlers above in the
+        // same pump, so state and ack arrive together, not a frame later.
+        for event in crate::ai::drain_events(crate::ai::shared_controls()) {
+            self.broadcast(&format!("ai-{event}"));
+        }
     }
     /// One picture on its way at a time per viewer: a slow window skips and
     /// gets a full expose later, it does not lag the others. Nobody there:
@@ -758,6 +801,83 @@ mod tests {
         ninth.read_exact(&mut frame).unwrap();
         assert_eq!(frame[0], 0x88);
         assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 1013);
+    }
+
+    #[test]
+    fn sidebar_layout_controls_and_ack_wiring_present() {
+        let html = include_str!("serve.html");
+        for needle in [
+            "grid-template-columns:minmax(0,1fr) 408px", // phone + wide sidebar, not fixed tiny overlay
+            "id=\"hide-sidebar\"", "id=\"show-sidebar\"", // collapsible
+            "@media (max-width:900px)", // mobile overlay
+            "id=\"aipause\"", "id=\"airesume\"", "id=\"aistop\"", "id=\"aisend\"",
+            "ai-control-ack", "ai-control", "ai-harness-json", "hello", "viewers",
+            "input-ack", "Not connected yet", // say() is never silent
+            "data-tab=\"activity\"", "data-tab=\"harness\"", "data-tab=\"explore\"",
+            "data-tab=\"memory\"", "data-tab=\"report\"",
+            "inForm", // sidebar typing is not hijacked as device keys
+            "type=\"button\"",
+        ] {
+            assert!(html.contains(needle), "serve.html missing {needle}");
+        }
+        // Pump must route clicks through the ack handler, not the old
+        // fire-and-forget wrappers, and phone controls must ack.
+        let src = include_str!("serve.rs");
+        assert!(src.contains("handle_ai_control(&s)"));
+        assert!(src.contains("input-ack Rotate"));
+        assert!(!src.contains(concat!("ai::stop(crate::ai::", "shared_controls())")));
+        // Old garbage panel markers are gone.
+        assert!(!html.contains("position:fixed;right:12px;top:12px;width:280px"));
+        assert!(!html.contains("max-height:160px;overflow:auto;font-size:11px"));
+    }
+
+    #[test]
+    fn control_click_acks_broadcast_to_both_viewers() {
+        use std::io::{Read, Write};
+        // Shared controls are global; set a known run and clean up after.
+        crate::ai::begin_run(crate::ai::shared_controls(), "ws control test", false);
+        let _ = crate::ai::drain_events(crate::ai::shared_controls());
+        let mut serve = Serve::new(0).unwrap();
+        let port = serve.l.local_addr().unwrap().port();
+        let connect = |serve: &mut Serve| {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(format!("GET /ws HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).unwrap();
+            for _ in 0..100 {
+                serve.accept(); serve.pump_pending();
+                if serve.pending.is_empty() { break; }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut head = vec![]; let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") { s.read_exact(&mut byte).unwrap(); head.push(byte[0]); }
+            s
+        };
+        fn read_text(s: &mut TcpStream) -> String {
+            let mut h = [0u8; 2]; s.read_exact(&mut h).unwrap();
+            let n = match h[1] & 127 {
+                126 => { let mut b = [0u8; 2]; s.read_exact(&mut b).unwrap(); u16::from_be_bytes(b) as usize }
+                127 => { let mut b = [0u8; 8]; s.read_exact(&mut b).unwrap(); u64::from_be_bytes(b) as usize }
+                n => n as usize,
+            };
+            let mut payload = vec![0u8; n]; s.read_exact(&mut payload).unwrap();
+            String::from_utf8_lossy(&payload).into_owned()
+        }
+        let mut a = connect(&mut serve);
+        let mut b = connect(&mut serve);
+        // Same handler pump() calls for a click, then the same broadcast
+        // pump() queues: both viewers must receive the ack.
+        let line = handle_ai_control("ai-pause").expect("pause handled");
+        serve.broadcast(&line);
+        let mut machineless = 0;
+        for s in [&mut a, &mut b] {
+            let line = read_text(s);
+            assert!(line.starts_with("ai-control-ack {"), "{line}");
+            assert!(line.contains("\"accepted\":true") && line.contains("pausing"), "{line}");
+            machineless += 1;
+        }
+        assert_eq!(machineless, 2);
+        crate::ai::finish_run(crate::ai::shared_controls(), false, "AI run stopped");
+        let _ = crate::ai::drain_events(crate::ai::shared_controls());
     }
 
     #[test]

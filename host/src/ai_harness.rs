@@ -682,6 +682,22 @@ impl Harness {
                 t.check_lines().join("; "))
         }).collect::<Vec<_>>().join("\n")
     }
+    /// Compact structured checklist for the serve sidebar: task rows with
+    /// status/steps and check chips, no raw ledger dump by default.
+    pub fn panel_json(&self) -> String {
+        let tasks = self.tasks.iter().enumerate().map(|(i, t)| {
+            let checks = t.success_checks.iter().map(|c| format!(
+                "{{\"label\":{},\"passed\":{},\"group\":{}}}",
+                crate::ai_http::json_string(&c.kind.describe()), c.passed,
+                crate::ai_http::json_string(&c.group))).collect::<Vec<_>>().join(",");
+            format!("{{\"n\":{},\"title\":{},\"status\":{},\"steps_used\":{},\"max_steps\":{},\"checks\":[{}],\"evidence\":{}}}",
+                i + 1, crate::ai_http::json_string(&t.title), crate::ai_http::json_string(t.status.as_str()),
+                t.steps_used, t.max_steps, checks,
+                crate::ai_http::json_string(&t.evidence.join("; ")))
+        }).collect::<Vec<_>>().join(",");
+        format!("{{\"goal\":{},\"active\":{},\"tasks\":[{}]}}",
+            crate::ai_http::json_string(&self.goal), self.active + 1, tasks)
+    }
     pub fn panel_text(&self) -> String {
         let mut out = format!("Harness goal: {}\n{}", self.goal, self.checklist_text());
         if !self.ledger.is_empty() {

@@ -1,43 +1,364 @@
 <!DOCTYPE html>
 <html lang="[[en]]"><head><meta charset="utf-8"><title>Tinydroid</title><meta name="viewport" content="width=device-width">
 <style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-content:center;justify-items:center;gap:12px;background:#0b2a6f;color:#fff;font:16px/1.5 system-ui,sans-serif}
-#p{background:#0a0f1c;border-radius:42px;padding:14px 14px 8px;box-shadow:0 0 0 2px #27375f,0 30px 60px -20px #040d26}
-canvas{display:block;height:min(calc(100vh - 150px),960px);object-fit:contain;border-radius:28px;touch-action:none;outline:0;background:#0b2a6f}
-canvas.lie{height:auto;width:min(calc(100vw - 48px),calc((100vh - 150px) * var(--a)),1280px)}canvas:fullscreen{width:100vw;height:100vh;border-radius:0;background:#000}
-#k{display:grid;grid-template-columns:repeat(5,1fr)}#k button{height:46px;border:0;border-radius:12px;background:none;color:#dbe7ff;font:inherit;cursor:pointer}#k button:hover{background:#182443}
-#s select{margin-left:12px;padding:4px 8px;border:1px solid #3a5aa8;border-radius:8px;background:#12337d;color:#fff;font:inherit}#t{position:fixed;width:240px;padding:0;border:0;font-size:16px;opacity:0;pointer-events:none}#s{color:#cfe0fb}
-#ai{position:fixed;right:12px;top:12px;width:280px;padding:10px;border:1px solid #3a5aa8;border-radius:12px;background:#12337df2}#ai button,#ai input{margin:3px;padding:6px;border:1px solid #6687c7;border-radius:8px;background:#1b3f8f;color:#fff;font:inherit}#ai input{width:155px}#aiout{min-height:24px;font-size:13px}
+*{box-sizing:border-box}
+:root{--bg:#0b2a6f;--panel:#10275c;--panel2:#0d1f4a;--card:#14306e;--line:#2c4c96;--text:#eef3ff;--muted:#a9bde6;--accent:#35c4ff;--good:#3ddc84;--warn:#ffd166;--bad:#ff6b6b;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+body{margin:0;min-height:100vh;display:grid;grid-template-columns:minmax(0,1fr) 408px;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+body.no-sidebar{grid-template-columns:minmax(0,1fr)}
+body.no-sidebar #ai{display:none}
+button{font:inherit;color:var(--text);background:#1b3f8f;border:1px solid #4a6fc0;border-radius:9px;padding:7px 12px;cursor:pointer}
+button:hover:not(:disabled){background:#25509f}
+button:disabled{opacity:.42;cursor:not-allowed}
+button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#stage{display:grid;place-content:center;justify-items:center;gap:10px;padding:18px 12px;min-width:0}
+#p{background:#0a0f1c;border-radius:42px;padding:14px 14px 8px;box-shadow:0 0 0 2px #27375f,0 30px 60px -20px #040d26;max-width:100%}
+canvas{display:block;height:min(calc(100vh - 176px),960px);max-width:calc(100vw - 470px);object-fit:contain;border-radius:28px;touch-action:none;outline:0;background:#0b2a6f;margin:0 auto}
+body.no-sidebar canvas{max-width:calc(100vw - 60px)}
+canvas.lie{height:auto;width:min(calc(100vw - 470px),calc((100vh - 176px) * var(--a)),1280px)}
+body.no-sidebar canvas.lie{width:min(calc(100vw - 60px),calc((100vh - 176px) * var(--a)),1280px)}
+canvas:fullscreen{width:100vw;height:100vh;max-width:none;border-radius:0;background:#000}
+#k{display:grid;grid-template-columns:repeat(5,1fr);gap:2px}
+#k button{height:46px;border:0;border-radius:12px;background:none;color:#dbe7ff;padding:4px 2px}
+#k button:hover{background:#182443}
+#s{display:flex;align-items:center;gap:10px;color:#cfe0fb;flex-wrap:wrap;justify-content:center}
+#s select{padding:5px 8px;border:1px solid #3a5aa8;border-radius:8px;background:#12337d;color:#fff;font:inherit}
+#t{position:fixed;width:240px;padding:0;border:0;font-size:16px;opacity:0;pointer-events:none}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--warn);display:inline-block;flex:none}
+.dot.ok{background:var(--good)} .dot.bad{background:var(--bad)}
+#show-sidebar{position:fixed;top:12px;right:12px;z-index:30;display:none}
+body.no-sidebar #show-sidebar{display:block}
+/* ---------- sidebar ---------- */
+#ai{background:var(--panel);border-left:1px solid var(--line);height:100vh;overflow-y:auto;overflow-x:hidden;padding:14px;display:flex;flex-direction:column;gap:12px}
+#ai h1{font-size:17px;margin:0}
+#ai h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.head{display:flex;align-items:center;gap:8px}
+.head .spacer{flex:1}
+.pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12px;color:var(--muted);background:var(--panel2)}
+.pill b{color:var(--text);font-weight:600}
+#run-state{font-weight:700}
+#run-state.running,#run-state.waiting_llm{color:var(--accent)}
+#run-state.paused,#run-state.pausing,#run-state.waiting_answer{color:var(--warn)}
+#run-state.stopped,#run-state.failed{color:var(--bad)}
+#run-state.completed{color:var(--good)}
+.controls{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.controls button{padding:10px 6px;font-weight:600}
+#aistop{background:#7a2230;border-color:#b04055}
+#aistop:hover:not(:disabled){background:#93303f}
+#control-msg{min-height:20px;color:var(--muted);font-size:13px;margin-top:8px;overflow-wrap:anywhere}
+#goal{overflow-wrap:anywhere;color:var(--text)}
+#goal.clamped{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.link{background:none;border:0;color:var(--accent);padding:2px 0;cursor:pointer}
+#question{display:none;border-color:var(--warn)}
+#question.show{display:block}
+#question-text{overflow-wrap:anywhere;margin-bottom:8px}
+.answer-row{display:flex;gap:8px}
+.answer-row input{flex:1;min-width:0;padding:9px;border-radius:9px;border:1px solid #4a6fc0;background:var(--panel2);color:var(--text);font:inherit}
+.answer-row input:disabled{opacity:.5}
+.hint{color:var(--muted);font-size:12px;margin-top:6px}
+.task{display:grid;grid-template-columns:26px minmax(0,1fr);gap:8px;padding:9px 0;border-top:1px solid var(--line)}
+.task:first-child{border-top:0;padding-top:2px}
+.task .icon{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:var(--panel2);border:1px solid var(--line);font-size:13px}
+.task.passed .icon{color:var(--good);border-color:var(--good)}
+.task.active .icon{color:var(--accent);border-color:var(--accent)}
+.task.failed .icon,.task.blocked .icon{color:var(--bad);border-color:var(--bad)}
+.task .title{font-weight:600;overflow-wrap:anywhere}
+.task .meta{color:var(--muted);font-size:12px}
+.chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+.chip{font-size:11px;border:1px solid var(--line);border-radius:999px;padding:2px 8px;color:var(--muted);overflow-wrap:anywhere}
+.chip.pass{color:var(--good);border-color:#2c7a4d}
+.task details{margin-top:6px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.tabs{display:flex;gap:4px;flex-wrap:wrap}
+.tabs button{padding:6px 10px;border-radius:999px;background:var(--panel2)}
+.tabs button[aria-selected="true"]{background:#25509f;border-color:var(--accent);color:#fff}
+.tabpane{display:none}
+.tabpane.show{display:block}
+.log{font-family:var(--mono);font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:9px;max-height:300px;overflow-y:auto;overflow-x:hidden}
+.empty{color:var(--muted);font-size:13px}
+.timeline{display:flex;flex-direction:column;gap:8px;max-height:420px;overflow-y:auto;overflow-x:hidden;padding-right:2px}
+.event{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:8px 10px;overflow-wrap:anywhere}
+.event .kind{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--accent);font-weight:700}
+.event .time{color:var(--muted);font-size:11px;margin-left:6px}
+.event .body{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:3px}
+.event.tool .body{font-family:var(--mono);font-size:12px}
+.row{display:flex;gap:8px;align-items:center}
+.row .spacer{flex:1}
+.small{padding:4px 9px;font-size:12px}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(20px);background:#0a0f1c;border:1px solid var(--accent);color:var(--text);border-radius:10px;padding:10px 16px;opacity:0;pointer-events:none;transition:.18s;z-index:50;max-width:min(92vw,560px);text-align:center;box-shadow:0 12px 32px #0008}
+#toast.show{opacity:1;transform:translateX(-50%)}
+@media (max-width:900px){
+  body{grid-template-columns:minmax(0,1fr)}
+  canvas{max-width:calc(100vw - 40px)}
+  canvas.lie{width:min(calc(100vw - 40px),calc((100vh - 176px) * var(--a)))}
+  #ai{position:fixed;top:0;right:0;width:min(92vw,408px);z-index:40;box-shadow:-18px 0 44px #000a}
+  body.no-sidebar #ai{display:none}
+}
 </style></head><body>
-<div id="p"><canvas id="c" tabindex="0"></canvas><input id="t" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="[[Keyboard]]"><div id="k"><button data-k="4">[[Back]]</button><button data-k="3">[[Home]]</button><button id="kb">[[Keyboard]]</button><button id="r">[[Rotate]]</button><button id="w">[[Full screen]]</button></div></div>
-<div id="s"><span id="m">[[Connecting]]</span><select id="f" aria-label="[[Frames per second]]"><option value="0">[[Dynamic FPS]]</option><option value="30">30 FPS</option><option value="60">60 FPS</option><option value="90">90 FPS</option><option value="120">120 FPS</option></select></div>
-<div id="ai"><b>AI test</b>
-<div><button id="aipause">Pause</button><button id="airesume">Resume</button><button id="aistop">Stop</button></div>
-<ol id="ai-tasks" style="font-size:12px;color:#cfe0fb;margin:4px 0;padding-left:18px"></ol><span id="ai-goal" style="font-size:12px; color:#88aacc; margin-bottom:4px; display:block;"></span>
-<div><input id="aianswer" placeholder="Answer question" style="width:100%"><button id="aisend">Send</button></div>
-<div style="margin-top:6px;font-size:11px;color:#88aacc">Harness (checklist/checks/ledger)</div><div id="ai-harness" style="max-height:160px;overflow:auto;font-size:11px;color:#cfe0fb;background:#0d1a2a;padding:4px;border-radius:4px;white-space:pre-wrap;word-break:break-word"></div>
-<div style="margin-top:6px;font-size:11px;color:#88aacc">Thinking</div><div id="ai-thinking" style="max-height:120px;overflow:auto;font-size:11px;color:#ffe9b0;background:#2a210d;padding:4px;border-radius:4px;white-space:pre-wrap"></div>
-<div style="margin-top:6px;font-size:11px;color:#88aacc">Calling</div><div id="ai-tool" style="font-size:11px;color:#b0ffd0;background:#0d2a1a;padding:4px;border-radius:4px;white-space:pre-wrap;word-break:break-all"></div>
-<div style="margin-top:6px;font-size:11px;color:#88aacc">Explore (node/edge/coverage)</div><div id="ai-explore" style="font-size:11px;color:#b0ffd0;background:#0d2a1a;padding:4px;border-radius:4px;white-space:pre-wrap;word-break:break-all;max-height:120px;overflow:auto"></div>
-<div style="margin-top:6px;font-size:11px;color:#88aacc">Memory graph (Turso/libSQL)</div><div id="ai-graph" style="font-size:11px;color:#d0b0ff;background:#1d0d2a;padding:4px;border-radius:4px;white-space:pre-wrap;word-break:break-all"></div>
-<div style="margin-top:6px;font-size:11px;color:#88aacc">Report</div><div id="ai-report" style="font-size:11px;color:#ffe9b0;background:#2a210d;padding:4px;border-radius:4px;white-space:pre-wrap;word-break:break-all"></div>
-<div id="ai-transcript" style="margin-top:6px; max-height:200px; overflow:auto; font-size:11px; color:#cfe0fb; background:#0d1a2a; padding:4px; border-radius:4px;"></div>
-<div id="aiout"></div>
-<p id="ai-status" style="margin-top:4px; font-size:11px; color:#88aacc;"></p>
-</div>
+<button type="button" id="show-sidebar" aria-label="Show AI panel">AI panel</button>
+<main id="stage">
+<div id="p"><canvas id="c" tabindex="0" aria-label="Device screen"></canvas><input id="t" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="[[Keyboard]]">
+<div id="k">
+<button type="button" data-k="4" data-name="Back">[[Back]]</button>
+<button type="button" data-k="3" data-name="Home">[[Home]]</button>
+<button type="button" id="kb">[[Keyboard]]</button>
+<button type="button" id="r">[[Rotate]]</button>
+<button type="button" id="w">[[Full screen]]</button>
+</div></div>
+<div id="s"><span class="dot" id="conn-dot" aria-hidden="true"></span><span id="conn">[[Connecting]]</span><span id="m"></span>
+<select id="f" aria-label="[[Frames per second]]"><option value="0">[[Dynamic FPS]]</option><option value="30">30 FPS</option><option value="60">60 FPS</option><option value="90">90 FPS</option><option value="120">120 FPS</option></select></div>
+</main>
+
+<aside id="ai" aria-label="AI test panel">
+  <div class="head">
+    <h1>AI test</h1>
+    <span class="pill"><span class="dot" id="side-dot"></span><b id="side-conn">Connecting</b></span>
+    <span class="pill" id="viewers" title="Connected viewers">1 viewer</span>
+    <span class="spacer"></span>
+    <button type="button" id="hide-sidebar" class="small" aria-label="Hide AI panel">Hide</button>
+  </div>
+
+  <section class="card" aria-label="Run controls">
+    <div class="row"><h2 style="margin:0">Run</h2><span class="spacer"></span><span id="run-state">Idle</span></div>
+    <div id="goal" class="clamped" style="margin:8px 0 2px">No goal yet. Start an ai or explore run and it will appear here.</div>
+    <button type="button" class="link" id="goal-toggle" hidden>Show full goal</button>
+    <div class="controls" style="margin-top:10px">
+      <button type="button" id="aipause" disabled>Pause</button>
+      <button type="button" id="airesume" disabled>Resume</button>
+      <button type="button" id="aistop" disabled>Stop</button>
+    </div>
+    <div id="control-msg" role="status" aria-live="polite">No active run</div>
+    <div class="hint" id="ai-status"></div>
+  </section>
+
+  <section class="card" id="question" aria-label="Question from the agent">
+    <h2>Agent asks</h2>
+    <div id="question-text"></div>
+    <div class="answer-row">
+      <input id="aianswer" placeholder="Type your answer" aria-label="Answer to the agent" disabled>
+      <button type="button" id="aisend" disabled>Send</button>
+    </div>
+    <div class="hint" id="answer-hint">Answer box enables when the agent asks a question.</div>
+  </section>
+
+  <section class="card" aria-label="Tasks">
+    <h2>Tasks</h2>
+    <div id="ai-tasks"><div class="empty">No tasks yet.</div></div>
+  </section>
+
+  <section class="card" aria-label="Run detail">
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" data-tab="activity" aria-selected="true">Activity</button>
+      <button type="button" role="tab" data-tab="harness" aria-selected="false">Harness</button>
+      <button type="button" role="tab" data-tab="explore" aria-selected="false">Explore</button>
+      <button type="button" role="tab" data-tab="memory" aria-selected="false">Memory</button>
+      <button type="button" role="tab" data-tab="report" aria-selected="false">Report</button>
+    </div>
+    <div class="tabpane show" id="tab-activity" style="margin-top:10px">
+      <h2>Thinking</h2>
+      <div class="log" id="ai-thinking"><span class="empty">Nothing yet.</span></div>
+      <h2 style="margin-top:12px">Calling</h2>
+      <div class="log" id="ai-tool"><span class="empty">No tool call yet.</span></div>
+      <div class="row" style="margin:12px 0 8px"><h2 style="margin:0">Timeline</h2><span class="spacer"></span>
+        <button type="button" class="small" id="copy-activity">Copy</button>
+        <button type="button" class="small" id="clear-activity">Clear</button></div>
+      <div class="timeline" id="ai-transcript"><div class="empty">Activity will appear here, newest first.</div></div>
+    </div>
+    <div class="tabpane" id="tab-harness" style="margin-top:10px">
+      <div class="row" style="margin-bottom:8px"><span class="hint" style="margin:0">Raw harness checklist and ledger.</span><span class="spacer"></span><button type="button" class="small" data-copy="ai-harness">Copy</button></div>
+      <div class="log" id="ai-harness"><span class="empty">No harness data yet.</span></div>
+    </div>
+    <div class="tabpane" id="tab-explore" style="margin-top:10px">
+      <div class="log" id="ai-explore"><span class="empty">No exploration yet. Run the explore command to map screens and buttons.</span></div>
+    </div>
+    <div class="tabpane" id="tab-memory" style="margin-top:10px">
+      <div class="log" id="ai-graph"><span class="empty">No memory graph yet.</span></div>
+    </div>
+    <div class="tabpane" id="tab-report" style="margin-top:10px">
+      <div class="log" id="ai-report"><span class="empty">No report yet.</span></div>
+    </div>
+  </section>
+</aside>
+<div id="toast" role="status" aria-live="polite"></div>
+
 <script>
 const $ = i => document.getElementById(i), c = $('c'), g = c.getContext('2d', { alpha: false });
 let ws, img, px, down = false, last = '', typing = false, half = false;
-const say = m => ws && ws.readyState === 1 && ws.send(m);
-$('aipause').onclick = () => say('ai-pause');
-$('airesume').onclick = () => say('ai-resume');
-$('aistop').onclick = () => say('ai-stop');
-$('aisend').onclick = () => sendAiAnswer();
-$('aianswer').onkeydown = e => { if (e.key === 'Enter') { sendAiAnswer(); } };
-function sendAiAnswer() { const v = $('aianswer').value; if (v) { say('ai-answer ' + v); $('aianswer').value = ''; } };
+let runState = 'idle', question = null, pendingControl = '';
+const ACTIVE = ['running', 'waiting_llm', 'waiting_answer', 'pausing', 'paused', 'stopping'];
+let toastTimer = null;
+function toast(msg) {
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
+}
+function say(m) {
+  if (ws && ws.readyState === 1) { ws.send(m); return true; }
+  toast('Not connected yet. Wait for Connected, then try again.');
+  return false;
+}
+function setConn(text, cls) {
+  $('conn').textContent = text; $('side-conn').textContent = text;
+  for (const d of [$('conn-dot'), $('side-dot')]) d.className = 'dot' + (cls ? ' ' + cls : '');
+}
+function prettyState(s) {
+  return { idle: 'Idle', running: 'Running', waiting_llm: 'Waiting for LLM', waiting_answer: 'Waiting for answer',
+    pausing: 'Pausing', paused: 'Paused', stopping: 'Stopping', stopped: 'Stopped',
+    completed: 'Completed', failed: 'Failed' }[s] || s;
+}
+function renderControls() {
+  const active = ACTIVE.includes(runState);
+  $('run-state').textContent = prettyState(runState);
+  $('run-state').className = runState;
+  $('aipause').disabled = !active || runState === 'paused' || runState === 'pausing' || runState === 'stopping' || !!pendingControl;
+  $('airesume').disabled = !(runState === 'paused' || runState === 'pausing') || !!pendingControl;
+  $('aistop').disabled = !active || runState === 'stopping' || !!pendingControl;
+  $('aipause').textContent = pendingControl === 'pause' ? 'Pausing...' : 'Pause';
+  $('airesume').textContent = pendingControl === 'resume' ? 'Resuming...' : 'Resume';
+  $('aistop').textContent = pendingControl === 'stop' ? 'Stopping...' : 'Stop';
+  const waiting = !!question;
+  $('question').classList.toggle('show', waiting);
+  if (waiting) $('question-text').textContent = question;
+  $('aianswer').disabled = !waiting;
+  $('aisend').disabled = !waiting || pendingControl === 'answer';
+  $('answer-hint').textContent = waiting ? 'The agent is blocked on this answer. Enter sends.' : 'Answer box enables when the agent asks a question.';
+}
+function setGoal(text) {
+  if (!text) return;
+  const el = $('goal'); el.textContent = text;
+  $('goal-toggle').hidden = text.length < 140;
+}
+$('goal-toggle').onclick = () => {
+  const el = $('goal'), clamped = el.classList.toggle('clamped');
+  $('goal-toggle').textContent = clamped ? 'Show full goal' : 'Show less';
+};
+function control(action, label) {
+  if (!say('ai-' + action)) return;
+  pendingControl = action;
+  $('control-msg').textContent = label + ' requested...';
+  toast(label + ' requested');
+  renderControls();
+  setTimeout(() => { if (pendingControl === action) { pendingControl = ''; renderControls(); } }, 5000);
+}
+$('aipause').onclick = () => control('pause', 'Pause');
+$('airesume').onclick = () => control('resume', 'Resume');
+$('aistop').onclick = () => control('stop', 'Stop');
+function sendAiAnswer() {
+  const v = $('aianswer').value.trim();
+  if (!v) { toast('Type an answer first'); return; }
+  if (!say('ai-answer ' + v)) return;
+  pendingControl = 'answer';
+  toast('Answer sent');
+  $('aianswer').value = '';
+  renderControls();
+}
+$('aisend').onclick = sendAiAnswer;
+$('aianswer').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); sendAiAnswer(); } e.stopPropagation(); });
+$('hide-sidebar').onclick = () => document.body.classList.add('no-sidebar');
+$('show-sidebar').onclick = () => document.body.classList.remove('no-sidebar');
+for (const b of document.querySelectorAll('.tabs [data-tab]')) {
+  b.onclick = () => {
+    for (const x of document.querySelectorAll('.tabs [data-tab]')) x.setAttribute('aria-selected', x === b ? 'true' : 'false');
+    for (const p of document.querySelectorAll('.tabpane')) p.classList.toggle('show', p.id === 'tab-' + b.dataset.tab);
+  };
+}
+function copyText(text, label) {
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => toast(label + ' copied'), () => toast('Copy failed'));
+  else toast('Clipboard unavailable in this browser');
+}
+$('copy-activity').onclick = () => copyText($('ai-transcript').innerText, 'Activity');
+$('clear-activity').onclick = () => { $('ai-transcript').innerHTML = '<div class="empty">Cleared.</div>'; };
+for (const b of document.querySelectorAll('[data-copy]')) b.onclick = () => copyText($(b.dataset.copy).innerText, 'Text');
+
+function setLog(id, text) { const el = $(id); el.textContent = text; el.scrollTop = el.scrollHeight; }
+function appendLog(id, text) {
+  const el = $(id);
+  if (el.querySelector('.empty')) el.textContent = '';
+  el.textContent += (el.textContent ? '\n' : '') + text;
+  el.scrollTop = el.scrollHeight;
+}
+function addEvent(kind, text) {
+  const box = $('ai-transcript');
+  if (box.querySelector('.empty')) box.innerHTML = '';
+  const div = document.createElement('div');
+  div.className = 'event ' + kind;
+  const head = document.createElement('div');
+  const k = document.createElement('span'); k.className = 'kind'; k.textContent = kind;
+  const time = document.createElement('span'); time.className = 'time'; time.textContent = new Date().toLocaleTimeString();
+  head.append(k, time);
+  const body = document.createElement('div'); body.className = 'body'; body.textContent = text;
+  div.append(head, body);
+  box.prepend(div);
+  while (box.children.length > 200) box.lastChild.remove();
+}
+const ICONS = { passed: '✓', active: '▶', failed: '✕', blocked: '?', pending: '○' };
+function renderTasks(data) {
+  const box = $('ai-tasks'); box.innerHTML = '';
+  if (!data || !data.tasks || !data.tasks.length) { box.innerHTML = '<div class="empty">No tasks yet.</div>'; return; }
+  if (data.goal) setGoal(data.goal);
+  for (const t of data.tasks) {
+    const row = document.createElement('div'); row.className = 'task ' + t.status;
+    const icon = document.createElement('div'); icon.className = 'icon'; icon.textContent = ICONS[t.status] || '○';
+    const main = document.createElement('div');
+    const title = document.createElement('div'); title.className = 'title'; title.textContent = t.n + '. ' + t.title;
+    const meta = document.createElement('div'); meta.className = 'meta';
+    const passed = (t.checks || []).filter(x => x.passed).length;
+    meta.textContent = prettyState(t.status) + ' · steps ' + t.steps_used + '/' + t.max_steps + ' · checks ' + passed + '/' + (t.checks || []).length;
+    main.append(title, meta);
+    if (t.checks && t.checks.length) {
+      const chips = document.createElement('div'); chips.className = 'chips';
+      for (const ch of t.checks) {
+        const chip = document.createElement('span');
+        chip.className = 'chip' + (ch.passed ? ' pass' : '');
+        chip.textContent = (ch.passed ? '✓ ' : '') + ch.label + (ch.group ? ' (any-of)' : '');
+        chips.appendChild(chip);
+      }
+      main.appendChild(chips);
+    }
+    if (t.evidence) {
+      const d = document.createElement('details');
+      const sum = document.createElement('summary'); sum.textContent = 'Evidence';
+      const body = document.createElement('div'); body.textContent = t.evidence;
+      d.append(sum, body); main.appendChild(d);
+    }
+    row.append(icon, main); box.appendChild(row);
+  }
+}
+function renderTasksText(text) {
+  // Fallback for older servers: "[x] 1/5 Title [passed] steps 0/16 checks: ..."
+  const tasks = [];
+  for (const line of text.split(/\n|(?=\[[x>!? ]\] \d+\/)/)) {
+    const m = line.trim().match(/^\[(.)\] (\d+)\/(\d+) (.*?) \[(\w+)\] steps (\d+)\/(\d+) checks: (.*)$/);
+    if (!m) continue;
+    tasks.push({ n: +m[2], title: m[4], status: m[5], steps_used: +m[6], max_steps: +m[7],
+      checks: m[8].split(';').map(x => x.trim()).filter(Boolean).map(x => ({ label: x.replace(/^\[[ x]\] /, ''), passed: x.startsWith('[x]'), group: '' })),
+      evidence: '' });
+  }
+  if (tasks.length) renderTasks({ tasks });
+}
+function applyControl(json) {
+  try {
+    const s = JSON.parse(json);
+    if (s.state) runState = s.state;
+    if (s.goal) setGoal(s.goal);
+    question = s.question || null;
+    if (s.message) $('control-msg').textContent = s.message;
+    renderControls();
+  } catch (e) { console.warn('tinydroid control parse', e); }
+}
+function applyAck(json) {
+  try {
+    const a = JSON.parse(json);
+    pendingControl = '';
+    if (a.state) runState = a.state;
+    $('control-msg').textContent = a.message || '';
+    toast((a.accepted ? '✓ ' : '✕ ') + (a.message || a.action));
+    addEvent('control', a.action + (a.accepted ? ' accepted: ' : ' rejected: ') + (a.message || ''));
+    renderControls();
+  } catch (e) { console.warn('tinydroid ack parse', e); }
+}
+
 let ac, heard = 0;
 const listen = () => { if (!ac) { ac = new AudioContext({ sampleRate: 48000 }); say('sound'); } if (ac.state === 'suspended') ac.resume(); };
-const hear = d => {   // 48 kHz, left and right in turn; pieces follow each other without a gap
+const hear = d => {
   if (!ac || ac.state !== 'running') return;
   const n = d.length / 2, b = ac.createBuffer(2, n, 48000), l = b.getChannelData(0), r = b.getChannelData(1), t = ac.currentTime;
   for (let i = 0; i < n; i++) { l[i] = d[2 * i] / 32768; r[i] = d[2 * i + 1] / 32768; }
@@ -46,56 +367,87 @@ const hear = d => {   // 48 kHz, left and right in turn; pieces follow each othe
 };
 let retry = 0, retryTimer = null, stableTimer = null;
 function open() {
-  // Never two sockets or two reconnect timers at once: duplicate tabs are
-  // separate viewers on the server, one page keeps exactly one connection.
   if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
   if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  setConn('Connecting', '');
   const sock = new WebSocket('ws://' + location.host + '/ws');
   ws = sock; sock.binaryType = 'arraybuffer';
   sock.onopen = () => {
     console.info('tinydroid ws: connected');
-    // Backoff resets only after the connection proves stable, so a socket
-    // that opens and drops every second still backs off.
+    setConn('Connected', 'ok');
     stableTimer = setTimeout(() => { retry = 0; }, 5000);
     if (ac) say('sound');
+    renderControls();
   };
   sock.onerror = () => console.warn('tinydroid ws: error');
   sock.onclose = e => {
     if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; }
     if (ws === sock) ws = null;
+    pendingControl = '';
     const delay = Math.min(10000, 400 * 2 ** retry) + Math.random() * 250;
     retry = Math.min(retry + 1, 6);
     console.warn(`tinydroid ws: closed code=${e.code} reason=${JSON.stringify(e.reason)} wasClean=${e.wasClean} retry_in_ms=${Math.round(delay)}`);
-    $('m').textContent = `[[Disconnected, trying again]] (${e.code}, ${(delay / 1000).toFixed(1)}s)`;
+    setConn(`[[Disconnected, trying again]] (${e.code}, ${(delay / 1000).toFixed(1)}s)`, 'bad');
+    renderControls();
     retryTimer = setTimeout(open, delay);
   };
   sock.addEventListener('message', e => { if (typeof e.data === 'string' && e.data.startsWith('url http') && confirm(`[[An app wants to open this page in the browser:]]\n\n` + e.data.slice(4, 304))) window.open(e.data.slice(4), '_blank', 'noopener'); });
   sock.onmessage = e => {
-    if (typeof e.data === 'string') { const [k, ...r] = e.data.split(' '), v = r.join(' '); if (k === 'mem') $('m').textContent = v; else if (k === 'fps') $('f').value = v; else if (k === 'language') location.reload(); else if (k === 'more') more && more(); else if (k === 'typing') { typing = v === '1'; half = false; $('t').value = last = ''; $('t').blur(); (typing ? $('t') : c).focus(); } else if (k === 'caret') place(v.split(' ').map(Number)); else if (k === 'keyboard' && v === '1') { $('t').value = last = ''; $('t').focus(); } else if (k === 'keyboard' && !typing) c.focus(); else if (k === 'ai-goal') { $('ai-goal').textContent = v; $('ai-tasks').innerHTML = ''; v.split(/;| then /).map(x => x.trim()).filter(Boolean).forEach(x => { const li = document.createElement('li'); li.textContent = x; $('ai-tasks').appendChild(li); }); } else if (k === 'ai-status') { $('ai-status').textContent = v; } else if (k === 'ai-thinking') { const t = $('ai-thinking'); t.textContent += (t.textContent ? '\n' : '') + v; t.scrollTop = t.scrollHeight; } else if (k === 'ai-tool') { $('ai-tool').textContent = v; } else if (k === 'ai-explore') { const t = $('ai-explore'); t.textContent += (t.textContent ? '\n' : '') + v; t.scrollTop = t.scrollHeight; } else if (k === 'ai-harness') { $('ai-harness').textContent = v; } else if (k === 'ai-tasks') { $('ai-tasks').innerHTML = ''; v.split(/(?=\[[x>!? ]\] \d+\/)/).map(x => x.trim()).filter(Boolean).forEach(x => { const li = document.createElement('li'); li.textContent = x; $('ai-tasks').appendChild(li); }); } else if (k === 'ai-graph') { $('ai-graph').textContent = v; } else if (k === 'ai-report') { $('ai-report').textContent = v; } else if (k === 'ai-transcript') { const t = $('ai-transcript'); t.textContent += (t.textContent ? '\n' : '') + v; t.scrollTop = t.scrollHeight; } else if (k === 'ai-answer') { $('aianswer').value = v; } return; }
-    // u16 screen w, h, then x, y, w, h of the changed part; rows of runs (count, colour)
+    if (typeof e.data === 'string') {
+      const sp = e.data.indexOf(' '), k = sp < 0 ? e.data : e.data.slice(0, sp), v = sp < 0 ? '' : e.data.slice(sp + 1);
+      if (k === 'hello') {
+        setConn('Connected', 'ok');
+        try { const h = JSON.parse(v); if (h.viewers) $('viewers').textContent = h.viewers + (h.viewers === 1 ? ' viewer' : ' viewers'); } catch (_) {}
+      }
+      else if (k === 'viewers') { const n = parseInt(v, 10); if (n) $('viewers').textContent = n + (n === 1 ? ' viewer' : ' viewers'); }
+      else if (k === 'mem') $('m').textContent = v;
+      else if (k === 'fps') $('f').value = v;
+      else if (k === 'input-ack') toast('✓ ' + v.replace(/^key 4$/, 'Back').replace(/^key 3$/, 'Home'));
+      else if (k === 'language') location.reload();
+      else if (k === 'more') more && more();
+      else if (k === 'typing') { typing = v === '1'; half = false; $('t').value = last = ''; $('t').blur(); (typing ? $('t') : c).focus(); }
+      else if (k === 'caret') place(v.split(' ').map(Number));
+      else if (k === 'keyboard' && v === '1') { $('t').value = last = ''; $('t').focus(); }
+      else if (k === 'keyboard' && !typing) c.focus();
+      else if (k === 'ai-goal') setGoal(v);
+      else if (k === 'ai-control') applyControl(v);
+      else if (k === 'ai-control-ack') applyAck(v);
+      else if (k === 'ai-question') { question = v; renderControls(); addEvent('question', v); toast('Agent asks: ' + v.slice(0, 90)); }
+      else if (k === 'ai-status') $('ai-status').textContent = v;
+      else if (k === 'ai-thinking') setLog('ai-thinking', v);
+      else if (k === 'ai-tool') setLog('ai-tool', v);
+      else if (k === 'ai-explore') appendLog('ai-explore', v);
+      else if (k === 'ai-harness') setLog('ai-harness', v);
+      else if (k === 'ai-harness-json') { try { renderTasks(JSON.parse(v)); } catch (err) { console.warn('tinydroid tasks parse', err); } }
+      else if (k === 'ai-tasks') renderTasksText(v);
+      else if (k === 'ai-graph') setLog('ai-graph', v);
+      else if (k === 'ai-report') { setLog('ai-report', v); addEvent('report', v); }
+      else if (k === 'ai-transcript') {
+        const sp2 = v.indexOf(' '), kind = sp2 < 0 ? 'event' : v.slice(0, sp2), body = sp2 < 0 ? v : v.slice(sp2 + 1);
+        if (kind !== 'report') addEvent(kind, body);
+      }
+      else if (k === 'ai-answer') { $('aianswer').value = v; }
+      return;
+    }
     if (!new Uint16Array(e.data, 0, 1)[0]) return hear(new Int16Array(e.data, 4));
     const h = new Uint16Array(e.data, 0, 6), d = new Uint32Array(e.data, 12), [W, H, x, y, w, n] = h;
     if (c.width !== W || c.height !== H || !img) { c.width = W; c.height = H; c.style.aspectRatio = W + '/' + H; c.style.setProperty('--a', W / H); c.classList.toggle('lie', W > H); img = g.createImageData(W, H); px = new Uint32Array(img.data.buffer); }
     let i = 0;
-    for (let r = y; r < y + n; r++) for (let q = r * W + x, z = q + w; q < z;) { const k = d[i++]; if (k & 0x80000000) { const m = k & 0xffff; px.set(d.subarray(i, i + m), q); i += m; q += m; } else { px.fill(d[i++], q, q + k); q += k; } }
+    for (let r = y; r < y + n; r++) for (let q = r * W + x, z = q + w; q < z;) { const kk = d[i++]; if (kk & 0x80000000) { const mm = kk & 0xffff; px.set(d.subarray(i, i + mm), q); i += mm; q += mm; } else { px.fill(d[i++], q, q + kk); q += kk; } }
     g.putImageData(img, 0, 0, x, y, w, n);
     say('ok');
   };
 }
-// files that are dropped here go to the device in pieces, each one when the last one is written
 let more;
 const put = async f => {
   $('m').textContent = `[[Copying {0}]]`.replace('{0}', () => f.name);
-  say(`file ${f.size} ${f.name}`);
+  if (!say(`file ${f.size} ${f.name}`)) return;
   for (let o = 0; o < f.size; o += 32768) { const b = await f.slice(o, o + 32768).arrayBuffer(); await new Promise(r => { more = r; say(b); }); }
-  say('done');
+  say('done'); toast('Copied ' + f.name);
 };
 document.ondragover = e => e.preventDefault();
 document.ondrop = async e => { e.preventDefault(); for (const f of [...e.dataTransfer.files]) await put(f); };
-// the picture is as big as it fits, with nothing beside it or above
 const at = e => { const r = c.getBoundingClientRect(), k = Math.min(r.width / c.width, r.height / c.height); return Math.round((e.clientX - r.left - (r.width - k * c.width) / 2) / k) + ' ' + Math.round((e.clientY - r.top - (r.height - k * c.height) / 2) / k); };
-// text goes into a field that nobody sees, so that input methods, dead keys and the panel with emoji work; it lies where the caret is, and their lists of words open there
-// (a view that is not a field for text, such as a web page, does not say where in it one writes: that is where somebody has tapped)
 let tapped = [0, 0];
 const place = ([l, t, r, b]) => { if (b - t > c.height / 7) [l, t, b] = [tapped[0], tapped[1] - 20, tapped[1] + 20]; const q = c.getBoundingClientRect(), k = Math.min(q.width / c.width, q.height / c.height), s = $('t').style; s.left = q.left + (q.width - k * c.width) / 2 + l * k + 'px'; s.top = q.top + (q.height - k * c.height) / 2 + t * k + 'px'; s.height = Math.max(8, (b - t) * k) + 'px'; };
 c.onmousedown = e => { if (typing) e.preventDefault(); };
@@ -105,21 +457,37 @@ c.onpointerup = e => { if (down) { down = false; say('t 1 ' + at(e)); } };
 c.oncontextmenu = e => { e.preventDefault(); key(4); };
 c.addEventListener('wheel', e => { e.preventDefault(); const far = d => -Math.max(-120, Math.min(120, d)) * 1.4; say(`w ${at(e)} ${far(e.deltaX)} ${far(e.deltaY)} ${+(Math.abs(e.deltaY) + Math.abs(e.deltaX) >= 50)}`); }, { passive: false });
 const key = (k, m) => { say(`k 0 ${k} ${m || 0}`); say(`k 1 ${k} ${m || 0}`); };
-for (const b of document.querySelectorAll('[data-k]')) b.onclick = () => key(+b.dataset.k);
+for (const b of document.querySelectorAll('[data-k]')) b.onclick = () => { if (say(`k 0 ${b.dataset.k} 0`)) say(`k 1 ${b.dataset.k} 0`); };
 const K = { Backspace: 67, Enter: 66, Tab: 61, Escape: 4, ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22, Delete: 112, Home: 122, End: 123 };
-// without a text to write, letters are the keys of a keyboard: down and up, as games want them
 const G = { Space: 62, ShiftLeft: 59, ShiftRight: 60, ControlLeft: 113, ArrowUp: 19, ArrowDown: 20, ArrowLeft: 21, ArrowRight: 22, Enter: 66 };
 const code = e => /^Key[A-Z]$/.test(e.code) ? e.code.charCodeAt(3) - 65 + 29 : /^Digit\d$/.test(e.code) ? +e.code[5] + 7 : G[e.code];
-const ku = e => { const k = code(e); if (!typing && k && e.target !== $('t')) { e.preventDefault(); say(`k 1 ${k} ${e.shiftKey ? 1 : 0}`); } };
-const kd = e => { if (e.key === 'F10') { e.preventDefault(); say('meter'); return; } if (e.metaKey || e.altKey || e.isComposing || e.ctrlKey && e.code !== 'ControlLeft') return; const g = code(e); if (!typing && g && e.target !== $('t')) { e.preventDefault(); say(`k 0 ${g} ${e.shiftKey ? 1 : 0}`); return; } if (K[e.key]) { e.preventDefault(); key(K[e.key], e.shiftKey ? 1 : 0); $('t').value = last = ''; } else if (e.key.length === 1 && e.target !== $('t')) { e.preventDefault(); say('x ' + e.key); } };
+const inForm = e => e.target !== $('t') && e.target.closest && e.target.closest('input, textarea, select, [contenteditable]');
+const ku = e => { if (inForm(e)) return; const k = code(e); if (!typing && k && e.target !== $('t')) { e.preventDefault(); say(`k 1 ${k} ${e.shiftKey ? 1 : 0}`); } };
+const kd = e => {
+  if (inForm(e)) return;
+  if (e.key === 'F10') { e.preventDefault(); say('meter'); return; }
+  if (e.metaKey || e.altKey || e.isComposing || e.ctrlKey && e.code !== 'ControlLeft') return;
+  const gg = code(e);
+  if (!typing && gg && e.target !== $('t')) { e.preventDefault(); say(`k 0 ${gg} ${e.shiftKey ? 1 : 0}`); return; }
+  if (K[e.key]) { e.preventDefault(); key(K[e.key], e.shiftKey ? 1 : 0); $('t').value = last = ''; }
+  else if (e.key.length === 1 && e.target !== $('t')) { e.preventDefault(); say('x ' + e.key); }
+};
 c.addEventListener('keydown', kd); c.addEventListener('keyup', ku); $('t').addEventListener('keydown', kd);
-$('r').onclick = () => { say('turn'); c.focus(); };
-$('w').onclick = () => { c.requestFullscreen(); c.focus(); };
+document.addEventListener('keydown', e => { if (e.target === document.body) kd(e); });
+document.addEventListener('keyup', e => { if (e.target === document.body) ku(e); });
+$('r').onclick = () => { if (say('turn')) toast('Rotate requested'); c.focus(); };
+$('w').onclick = () => {
+  const p = c.requestFullscreen && c.requestFullscreen();
+  if (p && p.catch) p.catch(err => toast('Full screen failed: ' + err.message));
+  else toast('Full screen');
+  c.focus();
+};
 $('t').addEventListener('compositionstart', () => { half = true; last = $('t').value; say('c '); });
 $('t').addEventListener('compositionupdate', e => { if (half) say('c ' + e.data); });
 $('t').addEventListener('compositionend', e => { if (!half) return; half = false; say((e.data ? 'x ' : 'c ') + e.data); $('t').value = last = ''; });
 $('t').addEventListener('input', e => { if (half || e.isComposing) return; const v = $('t').value; let i = 0; while (i < v.length && v[i] === last[i]) i++; for (let k = last.length; k > i; k--) key(67); if (v.length > i) say('x ' + v.slice(i)); last = v; });
-$('f').onchange = () => { say('fps ' + $('f').value); c.focus(); };
-$('kb').onclick = () => { $('t').value = last = ''; $('t').focus(); };
+$('f').onchange = () => { if (say('fps ' + $('f').value)) toast('FPS ' + ($('f').value === '0' ? 'dynamic' : $('f').value) + ' requested'); };
+$('kb').onclick = () => { $('t').value = last = ''; $('t').focus(); toast('Keyboard: type now, keys go to the device'); };
+renderControls();
 open();
 </script></body></html>
