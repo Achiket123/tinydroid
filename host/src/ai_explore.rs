@@ -629,7 +629,7 @@ pub fn loading_like(text: &str) -> bool {
         "loading", "please wait", "fetching", "syncing", "refreshing",
         "connecting", "initializing", "initialising", "preparing",
         "just a moment", "working on it", "getting things ready",
-        "loading contacts", "loading data", "loading content",
+        "loading data", "loading content",
     ].iter().any(|p| padded.contains(&format!(" {} ", normalize_text(p))))
         || n.contains("loading") && (text.contains("...") || text.contains('…'))
 }
@@ -637,16 +637,21 @@ pub fn loading_like(text: &str) -> bool {
 pub fn search_placeholder_like(label: &str) -> bool {
     let raw = label.trim();
     let n = normalize_text(raw);
-    if n == "search" || n.starts_with("search ") || n.contains("search contacts")
+    if n == "search" || n.starts_with("search ")
         || n.contains("search here") || n.contains("search by") {
         return true;
     }
-    // OCR often drops the word Search and leaves the placeholder tail,
-    // e.g. "name," + "email, phone, city..." on the Contacts screen.
-    let fields = ["name", "email", "phone", "city", "contact", "contacts"]
+    // OCR often drops the word Search and leaves a placeholder tail of
+    // generic field words separated by commas/ellipsis.
+    let fields = ["name", "title", "description", "notes", "message", "subject", "label", "value"]
         .iter().filter(|w| format!(" {n} ").contains(&format!(" {w} "))).count();
-    (raw.contains("...") || raw.contains('…') || raw.contains(','))
-        && fields >= 2
+    // Structural tail: several short comma-separated words ending in an
+    // ellipsis is a search placeholder whatever the field names are.
+    let comma_tail = (raw.contains("...") || raw.contains('…'))
+        && raw.matches(',').count() >= 2
+        && n.split_whitespace().count() <= 8;
+    comma_tail || ((raw.contains("...") || raw.contains('…') || raw.contains(','))
+        && fields >= 2)
 }
 
 fn placeholder_like(label: &str) -> bool {
@@ -823,7 +828,7 @@ pub fn template_key(title: &str, edge_labels: &[String], tree_empty: bool) -> St
         "new", "add", "search", "save", "cancel", "edit", "delete", "back", "next",
         "done", "settings", "home", "profile", "menu", "filter", "sort", "share",
         "retry", "ok", "yes", "no", "login", "sign in", "submit", "create", "update",
-        "details", "list", "contacts", "messages", "notifications", "account",
+        "details", "list", "notes", "tasks", "items", "messages", "notifications", "account",
     ];
     let mut structural: Vec<String> = edge_labels.iter()
         .map(|l| mask_all_numbers(l))
@@ -1102,7 +1107,7 @@ pub fn discover_edges(tree: &str, ocr: Option<&OcrResult>, width: usize, height:
     });
     // Cap repeated rows: same label shape (digits stripped) keeps only
     // representative samples, and generic OCR row/content candidates are
-    // capped per screen so every contact/detail field is not traversed.
+    // capped per screen so every row/detail field is not traversed.
     let row_limit = settings.representative_rows.max(1);
     let mut shape_counts: HashMap<String, usize> = HashMap::new();
     let mut generic_rows = 0usize;

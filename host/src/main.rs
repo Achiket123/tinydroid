@@ -38,6 +38,7 @@ mod ai_explore;
 mod ai_config;
 mod ai_ocr;
 mod ai_agent;
+mod ai_harness;
 mod ai_http;
 use ai::RunSignal;
 use std::sync::{Arc, Mutex};
