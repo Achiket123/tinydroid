@@ -102,6 +102,10 @@ pub struct Packet {
     pub est_tokens: usize,
     pub elements: usize,
     pub diff_lines: usize,
+    /// Compact delta for log/artifact when the screen is unchanged.
+    /// `text` always retains the full packet for panel/report.
+    pub delta_text: String,
+    pub unchanged: bool,
 }
 
 fn clean_label(label: &str) -> String {
@@ -252,7 +256,14 @@ fn merge_elements(tree: Vec<Element>, ocr: Vec<Element>) -> Vec<Element> {
                     e.label = candidate.label.clone();
                 }
                 if e.role == "text" && candidate.role != "text" { e.role = candidate.role.clone(); }
-                e.clickable = e.clickable || candidate.clickable;
+                // Bounds union: a tiny tree node must not shrink the
+                // OCR-proven title/label box.
+                e.bounds = [e.bounds[0].min(candidate.bounds[0]), e.bounds[1].min(candidate.bounds[1]),
+                    e.bounds[2].max(candidate.bounds[2]), e.bounds[3].max(candidate.bounds[3])];
+                // Clickable needs tree/action evidence. OCR guessing a
+                // row/label is clickable made EMAIL/PHONE look tappable.
+                e.clickable = e.clickable || (candidate.clickable
+                    && matches!(candidate.role.as_str(), "button" | "input"));
             }
             None => {
                 candidate.source = "ocr".into();
@@ -263,6 +274,78 @@ fn merge_elements(tree: Vec<Element>, ocr: Vec<Element>) -> Vec<Element> {
     out
 }
 
+
+fn is_field_label(normalized: &str) -> bool {
+    matches!(normalized, "id" | "sku" | "email" | "phone" | "mobile" | "city" | "address"
+        | "location" | "status" | "sync status" | "state" | "price" | "total" | "amount"
+        | "quantity" | "stock" | "availability" | "category" | "type" | "date" | "time"
+        | "created" | "updated" | "due" | "author" | "owner" | "assignee" | "priority"
+        | "rating" | "description" | "notes" | "note" | "tags" | "website" | "username"
+        | "account" | "balance" | "order" | "invoice" | "reference" | "version" | "size" | "weight")
+}
+fn looks_like_value(label: &str) -> bool {
+    let n = ai_ocr::normalize_text(label);
+    label.contains('@') || label.starts_with("http") || label.starts_with("www.")
+        || n.starts_with("id ") || n.starts_with("sku ")
+        || matches!(n.as_str(), "synced" | "active" | "inactive" | "pending" | "completed"
+            | "in stock" | "out of stock" | "shipped" | "delivered" | "-")
+        || (label.chars().filter(|c| c.is_ascii_digit()).count() >= 7
+            && label.chars().all(|c| c.is_ascii_digit() || "+- ()".contains(c)))
+        || (label.starts_with('$') && label.chars().any(|c| c.is_ascii_digit()))
+}
+fn refine_elements(elements: &mut Vec<Element>, kind: &str) {
+    // Merge adjacent title fragments in the header band (CONTACT + // + DETAIL).
+    let mut merged: Vec<Element> = Vec::new();
+    for e in elements.drain(..) {
+        let joinable = e.bounds[1] < 170 && !matches!(e.role.as_str(), "button" | "input" | "error");
+        if joinable {
+            if let Some(prev) = merged.iter_mut().rev().find(|p: &&mut Element| {
+                p.bounds[1] < 170 && !matches!(p.role.as_str(), "button" | "input" | "error")
+                    && (p.center().1 - e.center().1).abs() <= 28
+                    && e.bounds[0] - p.bounds[2] <= 90 && e.bounds[0] >= p.bounds[0]
+            }) {
+                if !prev.normalized().contains(&e.normalized()) {
+                    prev.label = clean_label(&format!("{} {}", prev.label, e.label));
+                }
+                prev.bounds = [prev.bounds[0].min(e.bounds[0]), prev.bounds[1].min(e.bounds[1]),
+                    prev.bounds[2].max(e.bounds[2]), prev.bounds[3].max(e.bounds[3])];
+                prev.role = "title".into();
+                prev.clickable = false;
+                if prev.source != e.source { prev.source = "tree+ocr".into(); }
+                continue;
+            }
+        }
+        merged.push(e);
+    }
+    *elements = merged;
+    let mut previous_was_label = false;
+    for e in elements.iter_mut() {
+        let n = e.normalized();
+        let initials = e.label.chars().count() <= 3
+            && e.label.chars().all(|c| c.is_ascii_uppercase());
+        if initials && e.role == "item" {
+            e.role = "text".into(); e.clickable = false;
+        } else if is_field_label(&n) && !matches!(e.role.as_str(), "input" | "button" | "error") {
+            e.role = "label".into(); e.clickable = false;
+        } else if previous_was_label && !matches!(e.role.as_str(), "input" | "button" | "error" | "title") {
+            e.role = if e.clickable && (e.label.contains('@') || e.label.starts_with("http")) { "link".into() } else { "value".into() };
+            if e.role == "value" { e.clickable = false; }
+        } else if looks_like_value(&e.label) && matches!(e.role.as_str(), "item" | "text" | "button") {
+            e.role = if e.clickable && e.source.contains("tree") && (e.label.contains('@') || e.label.starts_with("http")) {
+                "link".into()
+            } else { "value".into() };
+            if e.role == "value" { e.clickable = false; }
+        }
+        if kind == "detail" && e.role == "item" {
+            e.role = "text".into(); e.clickable = false;
+        }
+        if matches!(e.role.as_str(), "label" | "value" | "text" | "title" | "error" | "image") {
+            e.clickable = false;
+        }
+        previous_was_label = e.role == "label";
+    }
+}
+
 fn priority(e: &Element) -> u8 {
     match e.role.as_str() {
         "error" => 0,
@@ -271,7 +354,7 @@ fn priority(e: &Element) -> u8 {
         "title" => 3,
         "toggle" | "tab" => 4,
         "item" => 5,
-        "label" => 6,
+        "label" | "value" | "link" => 6,
         _ => 7,
     }
 }
@@ -309,6 +392,8 @@ fn snapshot_lines(elements: &[Element]) -> Vec<(String, String)> {
         if e.label.is_empty() || e.label == "[redacted]" { continue; }
         if e.bounds[3] <= 64 && !matches!(e.role.as_str(), "button" | "input") { continue; } // status bar
         if let Some(key) = mask_volatile(&e.label) {
+            // Numeric/status-only lines flap and are not meaningful diff.
+            if !key.chars().any(|c| c.is_ascii_alphabetic()) { continue; }
             if seen.insert(key.clone()) { out.push((key, e.label.clone())); }
         }
     }
@@ -330,6 +415,8 @@ pub fn build(input: &PacketInput) -> Packet {
     elements.retain(|e| !(e.bounds[3] <= 64
         && !matches!(e.role.as_str(), "button" | "input")
         && mask_volatile(&e.label).is_none()));
+    elements.sort_by_key(|e| (e.bounds[1] / 28, e.bounds[0], e.bounds[1]));
+    refine_elements(&mut elements, &input.kind);
     let total_elements = elements.len();
     // Cap by priority, then present in reading order with stable E ids.
     let cap = input.max_elements.clamp(1, 80);
@@ -374,7 +461,15 @@ pub fn build(input: &PacketInput) -> Packet {
     let diff_lines = gone.len() + appeared.len();
 
     let errors: Vec<String> = elements.iter().filter(|e| e.role == "error").map(|e| e.label.clone()).collect();
-    let mut events: Vec<String> = input.events.clone();
+    let mut events: Vec<String> = Vec::new();
+    for event in &input.events {
+        // Drop numeric-only OCR diff events and exact duplicates; the
+        // appeared/disappeared pair must not repeat the same payload.
+        let payload = event.split(['=', '[']).nth(1).unwrap_or("");
+        if (event.starts_with("text_appeared") || event.starts_with("text_disappeared"))
+            && !payload.chars().any(|c| c.is_ascii_alphabetic()) { continue; }
+        if !events.contains(event) { events.push(event.clone()); }
+    }
     if input.previous.as_ref().is_some_and(|p| p.kind != input.kind || p.template != input.template) {
         let ev = format!("template_changed({}->{})", from_kind, input.kind);
         if !events.iter().any(|e| e.contains("template_changed")) { events.insert(0, ev); }
@@ -414,7 +509,7 @@ pub fn build(input: &PacketInput) -> Packet {
         if e.selected { line.push_str(" selected=true"); }
         body.push(line);
     }
-    body.push(format!("DIFF from=template:{}({}) to=template:{}({}) dt={}ms",
+    body.push(format!("DIFF from=template:{}({}) to=template:{}({}) capture_dt_ms={}",
         from_kind, from_template, input.kind, input.template, input.dt_ms));
     for display in &gone { body.push(format!("- text_gone {}", quote(display))); }
     if gone_omitted > 0 { body.push(format!("- text_gone ... +{gone_omitted} more")); }
@@ -469,7 +564,27 @@ pub fn build(input: &PacketInput) -> Packet {
         }
     }
     let chars = text.len();
-    Packet { text, snapshot, chars, est_tokens: chars.div_ceil(4), elements: elements.len(), diff_lines }
+    let unchanged = input.previous.as_ref().is_some_and(|p| {
+        p.template == input.template && p.kind == input.kind && p.lines == lines
+    }) && gone.is_empty() && appeared.is_empty();
+    let delta_text = if unchanged {
+        let mut delta = vec![
+            format!("SCREEN unchanged template={} kind={} title={} fingerprint={}",
+                input.template, input.kind, quote(&title),
+                &input.fingerprint[..12.min(input.fingerprint.len())]),
+            format!("DIFF capture_dt_ms={} (no meaningful text diff) elements={}", input.dt_ms, elements.len()),
+            format!("CHECK active_task={} pending={:?} outcome={}",
+                quote(&input.active_task), input.pending_checks,
+                if input.outcome.is_empty() { "unknown" } else { &input.outcome }),
+            format!("NEXT_HINT {}", if input.next_hint.trim().is_empty() { "none".into() } else { input.next_hint.clone() }),
+            format!("IMAGE current_policy={} preview_only={}", input.image_policy, input.mode == TextPacketMode::Preview),
+        ];
+        let base = delta.join("\n");
+        delta.push(format!("TOKENS delta_chars={} delta_est_tokens~{} full_chars={} full_est_tokens~{}",
+            base.len() + 72, (base.len() + 72).div_ceil(4), chars, chars.div_ceil(4)));
+        delta.join("\n")
+    } else { text.clone() };
+    Packet { text, snapshot, chars, est_tokens: chars.div_ceil(4), elements: elements.len(), diff_lines, delta_text, unchanged }
 }
 
 #[cfg(test)]
@@ -517,7 +632,7 @@ mod tests {
             "button \"+ NEW\"",
             "input \"Search name, email, phone, city...\"",
             "item \"Abigail Rivera\"",
-            "DIFF from=template:none(none) to=template:list(abc123) dt=2072ms",
+            "DIFF from=template:none(none) to=template:list(abc123) capture_dt_ms=2072",
             "+ transient_text none",
             "+ error_text none",
             "+ value_visible_outside_input \"TinyTest-M82K7\" = false",
@@ -599,6 +714,44 @@ mod tests {
         let packet = build(&unknown);
         assert!(packet.text.contains("= unknown"), "{}", packet.text);
         assert!(packet.text.contains("source=none"), "{}", packet.text);
+    }
+
+
+    #[test]
+    fn detail_packet_roles_title_and_unchanged_delta() {
+        let mut input = base();
+        input.kind = "detail".into();
+        input.tree = "0\t40\t88\t72\t120\te---\tTextView\tCONTACT".into();
+        input.ocr = Some(ocr(&[
+            ("CONTACT", 40, 88, 150, 32), ("//", 198, 88, 34, 32), ("DETAIL", 240, 88, 120, 32),
+            ("TS", 70, 240, 44, 42), ("TinyTest-ZZ66M", 228, 240, 323, 42),
+            ("Smith", 228, 292, 110, 36), ("ID:", 228, 338, 44, 32), ("local_123", 282, 338, 220, 32),
+            ("EMAIL", 60, 430, 90, 32), ("tiny@example.com", 60, 470, 280, 36),
+            ("PHONE", 60, 550, 100, 32), ("+14155550199", 60, 590, 240, 36),
+            ("CITY", 60, 670, 80, 32), ("SYNC", 60, 750, 80, 32), ("STATUS", 150, 750, 110, 32),
+            ("SYNCED", 60, 790, 120, 36),
+        ]));
+        input.values = vec!["TinyTest-ZZ66M".into()];
+        input.next_hint = "host checker proven; advance task, no action needed".into();
+        input.outcome = "proven".into();
+        let packet = build(&input);
+        assert!(packet.text.contains("title \"CONTACT // DETAIL\" bounds=[40,88,360,120]"), "{}", packet.text);
+        assert!(packet.text.contains("text \"TS\""), "{}", packet.text);
+        assert!(packet.text.contains("label \"EMAIL\""), "{}", packet.text);
+        assert!(packet.text.contains("value \"tiny@example.com\""), "{}", packet.text);
+        assert!(packet.text.contains("label \"PHONE\""), "{}", packet.text);
+        assert!(!packet.text.contains("item \"EMAIL\""), "{}", packet.text);
+        assert!(packet.text.contains("NEXT_HINT host checker proven"), "{}", packet.text);
+
+        let mut again = input.clone();
+        again.previous = Some(packet.snapshot.clone());
+        again.dt_ms = 900;
+        let second = build(&again);
+        assert!(second.unchanged, "{}", second.text);
+        assert!(second.delta_text.contains("SCREEN unchanged"), "{}", second.delta_text);
+        assert!(second.delta_text.contains("capture_dt_ms=900"), "{}", second.delta_text);
+        assert!(second.delta_text.len() < second.text.len() / 2, "{}", second.delta_text);
+        assert!(second.text.contains("E1 title"), "full packet retained for panel");
     }
 
     #[test]

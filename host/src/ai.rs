@@ -28,6 +28,11 @@ pub struct Config {
     pub timeout_secs: u64,
     pub llm_timeout_secs: u64,
     pub llm_retries: usize,
+    /// Network rounds after a step budget is exhausted by transport
+    /// timeout/network/429/5xx. Blocked, not failed; checkpoint + retry.
+    pub llm_network_retries: usize,
+    pub llm_network_backoff_secs: u64,
+    pub llm_network_max_wait_secs: u64,
     pub llm_max_tokens: usize,
     pub reasoning_effort: Option<String>,
     pub llm_verbose: bool,
@@ -209,7 +214,7 @@ impl Default for ControlState {
 }
 impl ControlState {
     fn active(&self) -> bool {
-        matches!(self.run_state.as_str(), "running" | "waiting_llm" | "waiting_answer" | "pausing" | "paused" | "stopping")
+        matches!(self.run_state.as_str(), "running" | "waiting_llm" | "waiting_answer" | "pausing" | "paused" | "stopping" | "blocked_network")
     }
 }
 
@@ -217,6 +222,7 @@ impl ControlState {
 pub struct Controls {
     pub stop: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
+    pub retry: Arc<AtomicBool>,
     pub answer: Arc<Mutex<Option<String>>>,
     pub status: Arc<Mutex<String>>,
     pub events: Arc<Mutex<Vec<String>>>,
@@ -225,7 +231,7 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Self {
-        Controls { stop: Arc::new(AtomicBool::new(false)), pause: Arc::new(AtomicBool::new(false)), answer: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(String::new())), events: Arc::new(Mutex::new(Vec::new())), state: Arc::new(Mutex::new(ControlState::default())) }
+        Controls { stop: Arc::new(AtomicBool::new(false)), pause: Arc::new(AtomicBool::new(false)), retry: Arc::new(AtomicBool::new(false)), answer: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(String::new())), events: Arc::new(Mutex::new(Vec::new())), state: Arc::new(Mutex::new(ControlState::default())) }
     }
 }
 
@@ -279,7 +285,7 @@ pub fn finish_run(controls: &Controls, ok: bool, summary: &str) {
     {
         let mut st = controls.state.lock().unwrap();
         st.question = None;
-        st.run_state = if stopped { "stopped".into() } else if ok { "completed".into() } else { "failed".into() };
+        st.run_state = if stopped { "stopped".into() } else if ok { "completed".into() } else if summary.contains("blocked_network") { "blocked_network".into() } else { "failed".into() };
         st.message = summary.chars().take(300).collect();
     }
     std::env::remove_var("TINYDROID_AI_STOP");
@@ -305,9 +311,23 @@ pub fn request_pause(controls: &Controls) -> String {
     set_run_state(controls, "pausing", msg);
     ack(controls, "pause", true, msg)
 }
+pub fn request_retry(controls: &Controls) -> String {
+    let state = controls.state.lock().unwrap().run_state.clone();
+    if state != "blocked_network" { return ack(controls, "retry", false, "No network-blocked step is waiting to retry"); }
+    controls.retry.store(true, Ordering::Relaxed);
+    controls.pause.store(false, Ordering::Relaxed);
+    set_run_state(controls, "blocked_network", "Retry requested; recapturing screen and re-running checker before LLM");
+    ack(controls, "retry", true, "Retry now requested")
+}
 pub fn request_resume(controls: &Controls) -> String {
-    let active = controls.state.lock().unwrap().active();
+    let (active, state) = { let st = controls.state.lock().unwrap(); (st.active(), st.run_state.clone()) };
     if !active { return ack(controls, "resume", false, "No active run to resume"); }
+    if state == "blocked_network" {
+        controls.retry.store(true, Ordering::Relaxed);
+        controls.pause.store(false, Ordering::Relaxed);
+        set_run_state(controls, "blocked_network", "Resume requested; retrying network step after checker recapture");
+        return ack(controls, "resume", true, "Resume/retry requested");
+    }
     if !controls.pause.load(Ordering::Relaxed) { return ack(controls, "resume", true, "Run is not paused"); }
     controls.pause.store(false, Ordering::Relaxed);
     std::env::remove_var("TINYDROID_AI_PAUSE");
@@ -423,7 +443,7 @@ fn append_text_packet_context(context: String, mode: TextPacketMode, packet: Opt
     }
 }
 
-struct EmittedTextPacket { text: String, snapshot: ai_text_packet::Snapshot }
+struct EmittedTextPacket { text: String, snapshot: ai_text_packet::Snapshot, artifact: String }
 
 /// Generate/save/log/panel/report one OCR/tree/diff packet. Preview and on
 /// behave identically here; the caller decides whether model context sees
@@ -438,16 +458,18 @@ fn emit_text_packet(mode: TextPacketMode, log: bool, controls: &Controls,
     let (artifact, saved) = match screenshot_run_dir {
         Some(dir) => {
             let path = dir.join(&artifact_name);
-            let saved = ai_file::write_text_nonfatal("AI text packet", &path, &packet.text).saved;
+            // Unchanged screens: compact delta artifact/log; panel and
+            // report retain the full latest packet below.
+            let saved = ai_file::write_text_nonfatal("AI text packet", &path, &packet.delta_text).saved;
             (path.display().to_string(), saved)
         }
         None => (artifact_name.clone(), false),
     };
     if log {
         eprintln!("BEGIN OCR TREE DIFF PREVIEW step {step} mode={} preview_only={}", mode.as_str(), mode == TextPacketMode::Preview);
-        eprintln!("{}", packet.text);
+        eprintln!("{}", packet.delta_text);
         eprintln!("END OCR TREE DIFF PREVIEW step {step} artifact={artifact} saved={saved} chars={} est_tokens~{} elements={} diff_lines={}",
-            packet.chars, packet.est_tokens, packet.elements, packet.diff_lines);
+            packet.delta_text.len(), packet.delta_text.len().div_ceil(4), packet.elements, packet.diff_lines);
     } else {
         eprintln!("AI text packet: step={step} mode={} preview_only={} artifact={artifact} saved={saved} chars={} est_tokens~{} elements={} diff_lines={} (full packet in sidebar Text Packet tab / artifact file)",
             mode.as_str(), mode == TextPacketMode::Preview, packet.chars, packet.est_tokens, packet.elements, packet.diff_lines);
@@ -460,11 +482,11 @@ fn emit_text_packet(mode: TextPacketMode, log: bool, controls: &Controls,
     push_event(controls, "text-packet", &payload);
     report.text_packets.push(TextPacketRecord {
         step, mode: mode.as_str().into(), preview_only: mode == TextPacketMode::Preview,
-        artifact, saved, chars: packet.chars, est_tokens: packet.est_tokens,
+        artifact: artifact.clone(), saved, chars: packet.chars, est_tokens: packet.est_tokens,
         elements: packet.elements, diff_lines: packet.diff_lines,
         packet: packet.text.chars().take(8000).collect(),
     });
-    Some(EmittedTextPacket { text: packet.text, snapshot: packet.snapshot })
+    Some(EmittedTextPacket { text: packet.text, snapshot: packet.snapshot, artifact })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1554,6 +1576,16 @@ struct ResumeState {
     deterministic_open_attempted: bool,
     record_name: String,
     harness_state: String,
+    // Network checkpoint metadata (empty for ordinary app-launch resume).
+    goal: String,
+    endpoint: String,
+    model: String,
+    fingerprint: String,
+    template: String,
+    packet_artifact: String,
+    network_attempt: usize,
+    next_retry_unix: u64,
+    blocked_reason: String,
 }
 fn hex_encode(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
@@ -1588,9 +1620,12 @@ impl ResumeState {
     }
     fn encode(&self) -> String {
         let tiles: Vec<u8> = self.watcher_tiles.iter().flat_map(|c| [c.mean, c.edge, c.contrast]).collect();
-        format!("goal_hash={}\nnext_step={}\ntask_idx={}\nexecuted={}\ntask_actions={}\ntask_typed={}\ndone_rejections={}\nparse_failures={}\nelapsed_ms={}\nwatcher_signature={}\nwatcher_tiles={}\nwatcher_tile_hash={}\nwatcher_tree_hash={}\nwatcher_ocr_hash={}\nocr_warned={}\ndeterministic_open_attempted={}\nrecord_name={}\nharness_state={}\n",
+        format!("goal_hash={}\nnext_step={}\ntask_idx={}\nexecuted={}\ntask_actions={}\ntask_typed={}\ndone_rejections={}\nparse_failures={}\nelapsed_ms={}\nwatcher_signature={}\nwatcher_tiles={}\nwatcher_tile_hash={}\nwatcher_tree_hash={}\nwatcher_ocr_hash={}\nocr_warned={}\ndeterministic_open_attempted={}\nrecord_name={}\nharness_state={}\ngoal={}\nendpoint={}\nmodel={}\nfingerprint={}\ntemplate={}\npacket_artifact={}\nnetwork_attempt={}\nnext_retry_unix={}\nblocked_reason={}\n",
             self.goal_hash, self.next_step, self.task_idx, self.executed, self.task_actions, self.task_typed as u8, self.done_rejections, self.parse_failures, self.elapsed_ms,
-            hex_encode(&self.watcher_signature), hex_encode(&tiles), self.watcher_tile_hash, self.watcher_tree_hash, self.watcher_ocr_hash, self.ocr_warned as u8, self.deterministic_open_attempted as u8, self.record_name, hex_encode(self.harness_state.as_bytes()))
+            hex_encode(&self.watcher_signature), hex_encode(&tiles), self.watcher_tile_hash, self.watcher_tree_hash, self.watcher_ocr_hash, self.ocr_warned as u8, self.deterministic_open_attempted as u8, self.record_name, hex_encode(self.harness_state.as_bytes()),
+            hex_encode(self.goal.as_bytes()), hex_encode(self.endpoint.as_bytes()), hex_encode(self.model.as_bytes()),
+            self.fingerprint, self.template, hex_encode(self.packet_artifact.as_bytes()), self.network_attempt,
+            self.next_retry_unix, hex_encode(self.blocked_reason.as_bytes()))
     }
     fn decode(text: &str) -> Option<Self> {
         let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(|v| v.trim().to_string());
@@ -1613,6 +1648,15 @@ impl ResumeState {
             deterministic_open_attempted: get("deterministic_open_attempted").is_some_and(|v| v == "1"),
             record_name: get("record_name").unwrap_or_default(),
             harness_state: get("harness_state").or_else(|| get("verifier_state")).and_then(|v| hex_decode(&v)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+            goal: get("goal").and_then(|v| hex_decode(&v)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+            endpoint: get("endpoint").and_then(|v| hex_decode(&v)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+            model: get("model").and_then(|v| hex_decode(&v)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+            fingerprint: get("fingerprint").unwrap_or_default(),
+            template: get("template").unwrap_or_default(),
+            packet_artifact: get("packet_artifact").and_then(|v| hex_decode(&v)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
+            network_attempt: get("network_attempt").and_then(|v| v.parse().ok()).unwrap_or(0),
+            next_retry_unix: get("next_retry_unix").and_then(|v| v.parse().ok()).unwrap_or(0),
+            blocked_reason: get("blocked_reason").and_then(|v| hex_decode(&v)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default(),
         })
     }
 }
@@ -1632,6 +1676,40 @@ fn save_resume_state(path: &std::path::Path, state: &ResumeState) {
     ai_file::write_text_nonfatal("AI resume state", path, &state.encode());
 }
 
+pub fn checkpoint_path(config: &Config) -> std::path::PathBuf {
+    // Beside memory when configured (his config.yaml sets memory.jsonl),
+    // else beside the report, else in the screenshot root. Documented in
+    // README; same-goal rerun or --ai-resume detects it.
+    if let Some(memory) = &config.memory {
+        if let Some(parent) = std::path::Path::new(memory).parent().filter(|p| !p.as_os_str().is_empty()) {
+            return parent.join("tinydroid-ai-checkpoint.txt");
+        }
+        return std::path::PathBuf::from("tinydroid-ai-checkpoint.txt");
+    }
+    if let Some(report) = &config.report {
+        if let Some(parent) = std::path::Path::new(report).parent().filter(|p| !p.as_os_str().is_empty()) {
+            return parent.join("tinydroid-ai-checkpoint.txt");
+        }
+    }
+    std::path::Path::new(&config.screenshot_dir).join("tinydroid-ai-checkpoint.txt")
+}
+pub fn is_network_error(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    ["timed out", "timeout", "os error 10060", "os error 10061", "os error 10054",
+     "network", "connection", "connect", "dns", "tls", "cannot decrypt",
+     "429", "rate limit", "rate_limit", "http 500", "http 502", "http 503", "http 504",
+     "status 500", "status 502", "status 503", "status 504", "worker channel disconnected",
+     "transport", "temporarily unavailable", "service unavailable", "bad gateway"]
+        .iter().any(|needle| e.contains(needle))
+}
+pub fn network_backoff_secs(base: u64, round: usize) -> u64 {
+    // Default base 15 -> 15/30/60 capped, sensible for a free provider.
+    let shift = round.saturating_sub(1).min(4) as u32;
+    base.max(1).saturating_mul(1u64 << shift).min(60)
+}
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
 fn json_escape(s: &str) -> String { ai_http::json_string(s) }
 
 fn write_report(config: &Config, passed: bool, summary: &str, steps: usize, elapsed_ms: u64, failures: Vec<String>) {
@@ -1891,7 +1969,21 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
     };
     // Preserve step/task across the re-exec that an app Open triggers.
     let state_path = resume_state_path(config.resume);
-    let resumed = if config.resume {
+    let checkpoint_file = checkpoint_path(config);
+    // Same-goal checkpoint detection: a network-blocked run can be resumed
+    // by rerunning the same goal or with --ai-resume. Checker runs first on
+    // the recaptured screen, so a task completed meanwhile needs no LLM.
+    let checkpoint_resumed = std::fs::read_to_string(&checkpoint_file).ok()
+        .and_then(|text| ResumeState::decode(&text))
+        .filter(|st| st.goal_hash == hash_text(goal) && !st.blocked_reason.is_empty());
+    if let Some(st) = &checkpoint_resumed {
+        eprintln!("AI checkpoint: detected {} goal={:?} step={} task_idx={} network_attempt={} next_retry_unix={} endpoint={} model={} fingerprint={} template={} packet_artifact={} reason={:?}; resuming, recapture + checker first",
+            checkpoint_file.display(), st.goal, st.next_step, st.task_idx, st.network_attempt, st.next_retry_unix,
+            st.endpoint, st.model, st.fingerprint, st.template, st.packet_artifact, st.blocked_reason);
+    }
+    let resumed = if checkpoint_resumed.is_some() {
+        checkpoint_resumed.clone()
+    } else if config.resume {
         match std::fs::read_to_string(&state_path) {
             Ok(text) => match ResumeState::decode(&text) {
                 Some(st) if st.goal_hash == hash_text(goal) => { eprintln!("AI resume: step {} task_idx={} executed={} from {} (app launch preserved the run)", st.next_step, st.task_idx, st.executed, state_path.display()); Some(st) }
@@ -2019,6 +2111,9 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
     let mut previous_storyboard_frame: Option<ai_storyboard::Frame> = None;
     let mut previous_text_snapshot: Option<ai_text_packet::Snapshot> = None;
     let mut previous_text_packet_at: Option<Instant> = None;
+    let mut network_round = resumed.as_ref().map(|st| st.network_attempt).unwrap_or(0);
+    let mut network_waited_secs = 0u64;
+    let mut last_packet_artifact = resumed.as_ref().map(|st| st.packet_artifact.clone()).unwrap_or_default();
     if config.text_packet_mode == TextPacketMode::Preview {
         eprintln!("AI text packet: preview/shadow mode - OCR/tree/diff packet is saved, logged and shown in the sidebar Text Packet tab; model input is unchanged");
     } else if config.text_packet_mode == TextPacketMode::On {
@@ -2052,7 +2147,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 memory.record_proven(goal, &agent_report.steps);
                 agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
                 write_report(config, true, &evidence, executed, start.elapsed().as_millis() as u64, assertions.clone());
-                let _ = std::fs::remove_file(&state_path);
+                let _ = std::fs::remove_file(&state_path); let _ = std::fs::remove_file(&checkpoint_file);
                 println!("PASS: {evidence}");
                 return Ok(());
             }
@@ -2124,9 +2219,11 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
         }
     }
 
-    for step in first_step..=config.max_steps {
+    let mut step = first_step;
+    'step_loop: while step <= config.max_steps {
         if let Err(summary) = wait_if_paused(m, settle, &controls) { write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); return Err(summary); }
         if start.elapsed() >= timeout { let summary = format!("AI assistant timed out after {} seconds at step {step}, task {}/{}: {} (see AI LLM logs above)", timeout.as_secs(), task_idx + 1, tasks.len(), tasks[task_idx]); write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]); return Err(summary); }
+        let capture_started_at = Instant::now();
         let tree = capture_tree(m, settle, &view_buffer);
         let tree_fp = tree_fingerprint(&tree);
         let (width, height) = m.size();
@@ -2408,16 +2505,23 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 let v = v.trim().to_string();
                 if v.len() >= 3 && !values.contains(&v) { values.push(v); }
             };
-            push_value(&harness.test_value.clone(), &mut values);
-            push_value(&format!("{} Edited", harness.test_value), &mut values);
-            if let Some(task) = harness.active_task() {
-                for (_, value) in task.inputs.clone() { push_value(&value, &mut values); }
+            // Only task expected outcome values, never every typed field
+            // (Smith/email/phone lines were redundant noise in preview).
+            let edited = format!("{} Edited", harness.test_value);
+            if pending_checks.iter().any(|c| c.contains(&edited)) {
+                push_value(&edited, &mut values);
             }
-            for value in harness.typed_all.clone() { push_value(&value, &mut values); }
-            values.truncate(4);
+            if pending_checks.iter().any(|c| c.contains(&harness.test_value)) || values.is_empty() {
+                push_value(&harness.test_value.clone(), &mut values);
+            }
+            values.truncate(2);
             let needs_submit_hint = harness.active_task().is_some_and(|t| t.pending_checks().iter().any(|c| c.contains("typed_value_visible")));
-            let next_hint = if final_checker_evidence.is_some() {
-                "none (all tasks passed)".to_string()
+            let next_hint = if final_checker_evidence.is_some() || pending_checks.is_empty() {
+                "host checker proven; advance task, no action needed".to_string()
+            } else if pending_checks.iter().any(|c| c.contains("detail_visible")) && observation.kind == HarnessScreenKind::Detail {
+                "host checker detail evidence present; advance task, no action needed".to_string()
+            } else if pending_checks.iter().any(|c| c.contains("detail_visible")) {
+                format!("open the {:?} item to its detail screen (search/scroll if needed); do not wait or done on the list row", harness.test_value)
             } else if observation.normalized.contains("required") || observation.normalized.contains("invalid") {
                 "fix the validation/error text, then submit once".to_string()
             } else if needs_submit_hint && !harness.typed_all.is_empty() && observation.kind == HarnessScreenKind::Form {
@@ -2454,7 +2558,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 ocr: current_ocr.clone(),
                 ocr_unavailable: current_ocr.is_none() && tree_fp.sparse(),
                 previous: previous_text_snapshot.clone(),
-                dt_ms: previous_text_packet_at.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0),
+                dt_ms: previous_text_packet_at.map(|t| capture_started_at.duration_since(t).as_millis() as u64).unwrap_or(0),
                 transient_text: transient_text.clone(),
                 events: storyboard_events.clone(),
                 active_task: tasks[task_idx].clone(),
@@ -2470,7 +2574,8 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             if let Some(emitted) = emit_text_packet(config.text_packet_mode, config.text_packet_log,
                 &controls, screenshot_run_dir.as_deref(), input, &mut agent_report) {
                 previous_text_snapshot = Some(emitted.snapshot);
-                previous_text_packet_at = Some(Instant::now());
+                previous_text_packet_at = Some(capture_started_at);
+                last_packet_artifact = emitted.artifact.clone();
                 current_text_packet = Some(emitted.text);
             }
         }
@@ -2514,7 +2619,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 task_actions += 1;
                 save_state!(step + 1);
                 execute_controlled(m, &save_action, settle, Some(&controls))?;
-                continue;
+                step += 1; continue;
             }
         }
         // Deterministic launcher selector fallback: package unknown, but
@@ -2532,7 +2637,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                     let evidence = format!("Opened {label} deterministically by launcher selector tap {x},{y} ({why}); foreground {:?}; {loading}", signal(config).foreground());
                     eprintln!("AI deterministic open done: {evidence}");
                     complete_open_task!(evidence, step);
-                    continue;
+                    step += 1; continue;
                 } else {
                     eprintln!("AI deterministic open: no launcher tree/OCR selector matched label {label:?}; falling back to LLM for this open step");
                     deterministic_open_attempted = true;
@@ -2644,6 +2749,75 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             match rx.try_recv() {
                 Ok(Ok(response)) => break response,
                 Ok(Err(e)) => {
+                    if is_network_error(&e) {
+                        // Transport failure before any tool action executed:
+                        // blocked_network checkpoint, not task failed. The
+                        // same step is retried after backoff; recapture +
+                        // checker run first, so no action is repeated and a
+                        // task proven meanwhile needs no LLM call.
+                        network_round += 1;
+                        let backoff = network_backoff_secs(config.llm_network_backoff_secs, network_round);
+                        let can_retry = network_round <= config.llm_network_retries
+                            && network_waited_secs + backoff <= config.llm_network_max_wait_secs.max(backoff);
+                        let next_retry_unix = unix_now() + if can_retry { backoff } else { 0 };
+                        let mut checkpoint = ResumeState::new(hash_text(goal), step, task_idx, executed, task_actions, task_typed, done_rejections, parse_failures, start.elapsed().as_millis() as u64, last_sent.as_ref(), ocr_warned);
+                        checkpoint.deterministic_open_attempted = deterministic_open_attempted;
+                        checkpoint.record_name = record_name.clone();
+                        checkpoint.harness_state = harness.encode_state();
+                        checkpoint.goal = goal.to_string();
+                        checkpoint.endpoint = config.endpoint.clone();
+                        checkpoint.model = config.model.clone();
+                        checkpoint.fingerprint = current_fingerprint.clone();
+                        checkpoint.template = observation.template.clone();
+                        checkpoint.packet_artifact = last_packet_artifact.clone();
+                        checkpoint.network_attempt = network_round;
+                        checkpoint.next_retry_unix = next_retry_unix;
+                        checkpoint.blocked_reason = e.clone();
+                        save_resume_state(&checkpoint_file, &checkpoint);
+                        save_resume_state(&state_path, &checkpoint);
+                        let summary = format!("AI blocked_network step {step} task {}/{} {}: provider transport failed after {}s budget ({e}); checkpoint={} network_round={}/{} backoff={}s next_retry_unix={} model={} endpoint={}; task NOT failed, no action executed",
+                            task_idx + 1, tasks.len(), tasks[task_idx], config.llm_timeout_secs,
+                            checkpoint_file.display(), network_round, config.llm_network_retries, backoff,
+                            next_retry_unix, config.model, config.endpoint);
+                        eprintln!("{summary}");
+                        set_status(&controls, &summary);
+                        set_run_state(&controls, "blocked_network", &summary);
+                        push_event(&controls, "thinking", &format!("{summary}. Retry now / Resume / Stop in the panel, or rerun the same goal / --ai-resume to resume from checkpoint."));
+                        agent_report.summary = summary.clone();
+                        agent_report.harness = harness.to_json();
+                        if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
+                        write_report(config, false, &summary, executed, start.elapsed().as_millis() as u64, vec![summary.clone()]);
+                        if !can_retry {
+                            eprintln!("AI blocked_network: network retries exhausted (rounds {network_round}, waited {network_waited_secs}s); checkpoint kept at {} for same-goal / --ai-resume resume", checkpoint_file.display());
+                            return Err(summary);
+                        }
+                        controls.retry.store(false, Ordering::Relaxed);
+                        let mut remaining = backoff;
+                        while remaining > 0 {
+                            if controls.stop.load(Ordering::Relaxed) {
+                                let _ = std::fs::remove_file(&checkpoint_file);
+                                return Err("AI run stopped".into());
+                            }
+                            if controls.retry.load(Ordering::Relaxed) {
+                                eprintln!("AI blocked_network: Retry now requested; recapturing screen and re-running checker before LLM");
+                                break;
+                            }
+                            if controls.pause.load(Ordering::Relaxed) {
+                                set_run_state(&controls, "paused", "Paused during network backoff; Resume continues countdown, Retry now skips it");
+                                settle(m, 100, false);
+                                continue;
+                            }
+                            set_run_state(&controls, "blocked_network",
+                                &format!("blocked_network: retry {network_round}/{} in {remaining}s (next_retry_unix={next_retry_unix}); Retry now / Resume / Stop available", config.llm_network_retries));
+                            settle(m, 1000, false);
+                            remaining = remaining.saturating_sub(1);
+                            network_waited_secs += 1;
+                        }
+                        controls.retry.store(false, Ordering::Relaxed);
+                        set_run_state(&controls, "running", "Retrying network step: recapture + checker first, no repeated action");
+                        eprintln!("AI blocked_network: retrying same step {step} task {}/{}; recapture + checker first, LLM only if still not proven", task_idx + 1, tasks.len());
+                        continue 'step_loop;
+                    }
                     let summary = format!("AI step {step} task {}/{} {} failed: {e} (model={} endpoint={} llm_budget={}s max_attempts={})", task_idx + 1, tasks.len(), tasks[task_idx], config.model, config.endpoint, config.llm_timeout_secs, config.llm_retries);
                     eprintln!("{summary}");
                     set_status(&controls, &summary);
@@ -2692,7 +2866,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 harness.last_action_result = format!("previous reply was unusable ({summary}); reply with exactly one short JSON tool object only, no prose, for active task {}/{}", task_idx + 1, tasks.len());
                 executed += 1;
                 save_state!(step + 1);
-                continue;
+                step += 1; continue;
             }
         };
         // Loop breaker: block repeated entry/search/clear/same-action
@@ -2706,7 +2880,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             if let Some(evidence) = outcome.passed_evidence {
                 eprintln!("AI harness checker: {evidence} -> task {}/{} passed, advancing without LLM done", task_idx + 1, tasks.len());
                 complete_verified_task!(evidence, step);
-                continue;
+                step += 1; continue;
             }
             if harness.blocked_repeats >= 2 {
                 let summary = format!("AI harness task {}/{} blocked by loop breaker: {reason}", task_idx + 1, tasks.len());
@@ -2723,7 +2897,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             harness.last_action_result = format!("blocked by loop breaker: {reason}; choose a different action for the active task or done with observed evidence");
             executed += 1;
             save_state!(step + 1);
-            continue;
+            step += 1; continue;
         }
         push_event(&controls, "tool", &replay_line(&action));
         if matches!(action, Action::AssertText(_) | Action::AssertElement(_) | Action::AssertGone(_)) {
@@ -2817,7 +2991,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 executed += 1;
                 save_state!(step + 1);
             }
-            continue;
+            step += 1; continue;
         }
         // Combined tree + OCR + tile + perceptual fingerprint: canvas-only
         // screens and one-digit text changes are distinct screens.
@@ -2857,7 +3031,7 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                 harness.last_action_result = format!("done rejected: {reason}; perform the active task with real actions, do not output done until the checker sees evidence");
                 executed += 1;
                 save_state!(step + 1);
-                continue;
+                step += 1; continue;
             }
         }
         match &action {
@@ -2952,21 +3126,21 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
                     settle(m, 50, false);
                 };
                 harness.last_action_result = format!("user answer: {}", user_answer.trim());
-                continue;
+                step += 1; continue;
             }
             if let Action::Done(done_summary) = &action {
                 match harness.validate_done(done_summary, task_actions, task_typed) {
                     Ok(evidence) => {
                         if !harness.all_passed() {
                             complete_verified_task!(evidence, step);
-                            continue;
+                            step += 1; continue;
                         }
                         agent_report.assertions.push((format!("task {}/{} {}: {}", task_idx + 1, tasks.len(), tasks[task_idx], evidence), true));
                         memory.record("task", &format!("passed {}/{} {} {done_summary}", task_idx + 1, tasks.len(), tasks[task_idx]));
                     }
                     Err(reason) => {
                         harness.last_action_result = format!("done rejected: {reason}");
-                        continue;
+                        step += 1; continue;
                     }
                 }
             }
@@ -2981,10 +3155,11 @@ fn run_inner(m: &mut Machine, goal: &str, config: &Config, settle: &mut impl FnM
             push_event(&controls, "graph", &memory.graph_summary());
             agent_report.harness = harness.to_json(); if let Some(path) = &config.report { let _ = agent_report.write(&format!("{path}.agent.json")); }
             write_report(config, true, &summary, executed, start.elapsed().as_millis() as u64, Vec::new());
-            let _ = std::fs::remove_file(&state_path);
+            let _ = std::fs::remove_file(&state_path); let _ = std::fs::remove_file(&checkpoint_file);
             println!("PASS: {summary}");
             return Ok(());
         }
+        step += 1;
     }
     let summary = format!("AI harness reached the {}/{} step limit at task {}/{}: {}; pending checks {:?}", config.max_steps, config.max_steps, task_idx + 1, tasks.len(), tasks[task_idx], harness.active_task().map(|t| t.pending_checks()).unwrap_or_default());
     harness.fail_active(&summary, true);
@@ -4452,6 +4627,67 @@ mod tests {
         );
         assert!(a.contains("Rs 1499"));
         assert!(!a.contains("Rs 1999"));
+    }
+
+
+    #[test]
+    fn network_checkpoint_retry_classification_backoff_and_resume_roundtrip() {
+        assert!(is_network_error("network timeout os error 10060 after 60s"));
+        assert!(is_network_error("HTTP 429 rate limit"));
+        assert!(is_network_error("status 503 service unavailable"));
+        assert!(!is_network_error("model reply must contain JSON"));
+        assert_eq!([1,2,3,4].map(|r| network_backoff_secs(15, r)), [15,30,60,60]);
+
+        // Mock transport: timeout, then success on the retry round. The
+        // checkpoint carries everything needed to resume the same step.
+        let mut checkpoint = ResumeState::default();
+        checkpoint.goal_hash = hash_text("goal");
+        checkpoint.next_step = 10;
+        checkpoint.task_idx = 2;
+        checkpoint.goal = "goal".into();
+        checkpoint.endpoint = "https://example.test/v1/chat/completions".into();
+        checkpoint.model = "auto/coding:free".into();
+        checkpoint.fingerprint = "abc123".into();
+        checkpoint.template = "detail-template".into();
+        checkpoint.packet_artifact = "step-010-ocr-tree-diff.txt".into();
+        checkpoint.network_attempt = 1;
+        checkpoint.next_retry_unix = 123456;
+        checkpoint.blocked_reason = "os error 10060".into();
+        checkpoint.record_name = "TinyTest-ZZ66M".into();
+        checkpoint.harness_state = "ledger-state".into();
+        let decoded = ResumeState::decode(&checkpoint.encode()).unwrap();
+        assert_eq!(decoded, checkpoint);
+
+        // Checker-before-retry: detail evidence advances Read with no LLM.
+        let tasks = plan_goal("Open Notes and test CRUD", "TinyTest-ZZ66M", &[]);
+        let mut harness = Harness::new("goal", "TinyTest-ZZ66M", tasks);
+        harness.tasks[0].status = TaskStatus::Passed;
+        harness.tasks[1].status = TaskStatus::Passed;
+        harness.active = 2;
+        harness.tasks[2].status = TaskStatus::Active;
+        let obs = Observation::new(
+            "Item detail TinyTest-ZZ66M EMAIL tiny@example.com PHONE +14155550199 SYNC STATUS SYNCED".to_string(),
+            String::new(), "fp".to_string());
+        assert!(harness.observe(obs).passed_evidence.is_some());
+        assert_eq!(harness.active, 3);
+    }
+
+    #[test]
+    fn blocked_network_panel_retry_resume_stop_controls() {
+        let controls = Controls::default();
+        begin_run(&controls, "goal", false);
+        set_run_state(&controls, "blocked_network", "blocked_network retry in 15s");
+        assert!(control_snapshot(&controls).contains("blocked_network"));
+        assert!(request_retry(&controls).contains("\"accepted\":true"));
+        assert!(controls.retry.load(Ordering::Relaxed));
+        controls.retry.store(false, Ordering::Relaxed);
+        assert!(request_resume(&controls).contains("\"accepted\":true"));
+        assert!(controls.retry.load(Ordering::Relaxed));
+        assert!(request_pause(&controls).contains("\"accepted\":true"));
+        assert!(request_stop(&controls).contains("\"accepted\":true"));
+        controls.stop.store(false, Ordering::Relaxed);
+        finish_run(&controls, false, "AI blocked_network checkpoint kept");
+        assert_eq!(controls.state.lock().unwrap().run_state, "blocked_network");
     }
 
     #[test]

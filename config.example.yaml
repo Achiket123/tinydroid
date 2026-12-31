@@ -22,6 +22,13 @@ timeout_secs: 600
 llm_timeout_secs: 60
 # Maximum attempts inside llm_timeout_secs.
 llm_retries: 3
+# Transport timeout/network/429/5xx after the step budget is
+# blocked_network, not task failed: checkpoint saved beside memory
+# (tinydroid-ai-checkpoint.txt), same step retried after backoff
+# 15/30/60s with recapture + checker first. Panel Retry now/Resume/Stop.
+llm_network_retries: 3
+llm_network_backoff_secs: 15
+llm_network_max_wait_secs: 180
 # Output token cap per reply. Reasoning models can spend the whole cap
 # thinking and return content=null (finish_reason=length); that reply is
 # retried concise JSON-only inside the step budget, never fatal.

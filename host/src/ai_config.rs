@@ -20,6 +20,9 @@ pub struct FileConfig {
     pub llm_timeout_secs: Option<u64>,
     /// Maximum LLM attempts inside llm_timeout_secs.
     pub llm_retries: Option<usize>,
+    pub llm_network_retries: Option<usize>,
+    pub llm_network_backoff_secs: Option<u64>,
+    pub llm_network_max_wait_secs: Option<u64>,
     /// Output token cap per LLM reply (reasoning models need headroom).
     pub llm_max_tokens: Option<usize>,
     /// Optional reasoning_effort sent to the provider (minimal/low/medium/high).
@@ -156,6 +159,9 @@ pub fn parse(text: &str) -> Result<FileConfig, String> {
             "timeout" | "timeout_secs" | "ai_timeout" => u(&mut c.timeout_secs)?,
             "llm_timeout" | "llm_timeout_secs" | "ai_llm_timeout" | "ai_llm_timeout_secs" | "step_timeout_secs" => u(&mut c.llm_timeout_secs)?,
             "llm_retries" | "llm_max_attempts" | "ai_llm_retries" | "ai_llm_max_attempts" => z(&mut c.llm_retries)?,
+            "llm_network_retries" | "ai_llm_network_retries" | "network_retries" => z(&mut c.llm_network_retries)?,
+            "llm_network_backoff_secs" | "ai_llm_network_backoff_secs" | "network_backoff_secs" => u(&mut c.llm_network_backoff_secs)?,
+            "llm_network_max_wait_secs" | "ai_llm_network_max_wait_secs" | "network_max_wait_secs" => u(&mut c.llm_network_max_wait_secs)?,
             "llm_max_tokens" | "max_tokens" | "ai_llm_max_tokens" | "ai_max_tokens" => z(&mut c.llm_max_tokens)?,
             "reasoning_effort" | "ai_reasoning_effort" => {
                 let effort = unquote(value).to_ascii_lowercase();
@@ -321,9 +327,9 @@ mod tests {
         assert_eq!(x.explore_fresh, Some(false));
         assert_eq!(x.explore_recheck, Some(true));
         assert_eq!(parse("launch_timeout_secs: 40\n").unwrap().launch_timeout_secs, Some(40));
-        let l = parse("llm_timeout_secs: 45\nllm_retries: 2\nllm_max_tokens: 4096\nreasoning_effort: low\n").unwrap();
+        let l = parse("llm_timeout_secs: 45\nllm_retries: 2\nllm_network_retries: 3\nllm_network_backoff_secs: 15\nllm_network_max_wait_secs: 180\nllm_max_tokens: 4096\nreasoning_effort: low\n").unwrap();
         assert_eq!(l.llm_timeout_secs, Some(45));
-        assert_eq!(l.llm_retries, Some(2));
+        assert_eq!(l.llm_retries, Some(2)); assert_eq!(l.llm_network_retries, Some(3)); assert_eq!(l.llm_network_backoff_secs, Some(15)); assert_eq!(l.llm_network_max_wait_secs, Some(180));
         assert_eq!(l.llm_max_tokens, Some(4096));
         assert_eq!(l.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(parse("reasoning_effort: none\n").unwrap().reasoning_effort.as_deref(), Some(""));

@@ -312,6 +312,7 @@ fn handle_ai_control(s: &str) -> Option<String> {
         "ai-stop" => crate::ai::request_stop(crate::ai::shared_controls()),
         "ai-pause" => crate::ai::request_pause(crate::ai::shared_controls()),
         "ai-resume" => crate::ai::request_resume(crate::ai::shared_controls()),
+        "ai-retry" => crate::ai::request_retry(crate::ai::shared_controls()),
         "ai-answer" => crate::ai::request_answer(crate::ai::shared_controls(), rest),
         _ => return None,
     };
@@ -567,7 +568,7 @@ impl Serve {
                         let w: Vec<&str> = s.splitn(2, ' ').collect();
                         let v: Vec<f32> = w.get(1).map_or(vec![], |x| x.split(' ').filter_map(|n| n.parse().ok()).collect());
                         match (w[0], v.len()) {
-                            ("ai-stop" | "ai-pause" | "ai-resume" | "ai-answer", _) => { if let Some(line) = handle_ai_control(&s) { queued.push(line); } }
+                            ("ai-stop" | "ai-pause" | "ai-resume" | "ai-retry" | "ai-answer", _) => { if let Some(line) = handle_ai_control(&s) { queued.push(line); } }
                             ("file", _) => { let (n, name) = w.get(1).and_then(|x| x.split_once(' ')).unwrap_or(("", "")); c.gift = n.parse().ok().and_then(|n| Gift::new(&self.data, n, name)); }
                             ("done", _) => { let r = c.gift.take().and_then(|g| g.done()); match r { Some((n, true)) => self.open = Some(format!("/data/app/{n}")), r => { tinydroid_core::fw::sysui::toast(&mut m.vm, &r.map_or(tr!("The file can't be copied").into(), |x| tr!("Copied to Downloads: {0}", x.0)), 5000); } } }
                             ("ok", _) => {

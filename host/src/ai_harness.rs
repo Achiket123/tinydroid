@@ -256,6 +256,11 @@ pub struct Observation {
     pub template: String,
     pub kind: ScreenKind,
     pub count: Option<i64>,
+    /// Structural detail evidence (label/value pairs, secondary fields,
+    /// detail marker), independent of the coarse screen kind.
+    pub detail_score: usize,
+    pub detail_pairs: Vec<String>,
+    pub detail_signals: Vec<String>,
 }
 impl Observation {
     pub fn new(text: impl Into<String>, tree: impl Into<String>, fingerprint: impl Into<String>) -> Self {
@@ -265,7 +270,9 @@ impl Observation {
         let kind = classify_screen(&text, &tree);
         let template = template_of(&normalized, &tree, kind);
         let count = extract_count(&normalized);
-        Self { text, transient_text: String::new(), events: vec![], normalized, tree, fingerprint: fingerprint.into(), template, kind, count }
+        let detail = detail_evidence(&text, &tree);
+        Self { text, transient_text: String::new(), events: vec![], normalized, tree, fingerprint: fingerprint.into(), template, kind, count,
+            detail_score: detail.score, detail_pairs: detail.pairs, detail_signals: detail.signals }
     }
     pub fn contains(&self, value: &str) -> bool { has_phrase(&self.normalized, value) }
     pub fn contains_transient(&self, value: &str) -> bool {
@@ -371,6 +378,111 @@ fn template_of(normalized: &str, tree: &str, kind: ScreenKind) -> String {
     crate::ai_agent::hash_text(&parts.join("|"))[..12].to_string()
 }
 
+
+#[derive(Clone, Debug, Default)]
+pub struct DetailEvidence {
+    pub score: usize,
+    pub pairs: Vec<String>,
+    pub signals: Vec<String>,
+    pub repeated_rows: usize,
+    pub has_search: bool,
+}
+
+const FIELD_LABELS: &[&str] = &[
+    "id", "sku", "email", "phone", "mobile", "city", "address", "location",
+    "status", "sync status", "state", "price", "total", "amount", "quantity",
+    "stock", "availability", "category", "type", "date", "time", "created",
+    "updated", "due", "author", "owner", "assignee", "priority", "rating",
+    "description", "notes", "note", "tags", "website", "username", "account",
+    "balance", "order", "invoice", "reference", "version", "size", "weight",
+];
+
+fn screen_lines(text: &str, tree: &str) -> Vec<String> {
+    let mut lines: Vec<String> = text.lines().map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty()).collect();
+    // OCR text may arrive as one flattened line while the tree carries the
+    // real labels. Add tree labels as lines for pair detection.
+    for line in tree.lines() {
+        let f: Vec<&str> = line.splitn(8, '\t').collect();
+        if f.len() == 8 && !f[7].trim().is_empty() { lines.push(f[7].trim().to_string()); }
+    }
+    if lines.len() <= 1 {
+        // Flattened OCR: split before known field labels / detail markers so
+        // "EMAIL a@b PHONE 123 CITY X" still yields label/value segments.
+        let flat = normalize_words(text);
+        let mut segments = Vec::new();
+        let mut rest = format!(" {flat} ");
+        for label in FIELD_LABELS.iter().chain(["detail", "details", "profile", "overview", "summary", "info"].iter()) {
+            let needle = format!(" {label} ");
+            if let Some(at) = rest.find(&needle) {
+                let tail = rest[at + 1..].trim().to_string();
+                if !tail.is_empty() { segments.push(tail); }
+                rest = format!("{} ", &rest[..at]);
+            }
+        }
+        if segments.len() >= 2 { lines.extend(segments); }
+    }
+    lines
+}
+
+/// Generic detail evidence: label/value structure, not app vocabulary.
+/// A detail page shows one entity plus several associated fields; a list
+/// shows repeated rows (often repeated emails/phones) and usually search.
+pub fn detail_evidence(text: &str, tree: &str) -> DetailEvidence {
+    let normalized = normalize_words(text);
+    let lines = screen_lines(text, tree);
+    let mut pairs: Vec<String> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let n = normalize_words(line);
+        for label in FIELD_LABELS {
+            if n == *label {
+                if let Some(next) = lines.get(i + 1) {
+                    let value = normalize_words(next);
+                    if !value.is_empty() && !FIELD_LABELS.contains(&value.as_str()) {
+                        let pair = format!("{label}={}", next.trim().chars().take(48).collect::<String>());
+                        if !pairs.contains(&pair) { pairs.push(pair); }
+                    }
+                }
+            } else if let Some(rest) = n.strip_prefix(&format!("{label} ")) {
+                if !rest.trim().is_empty() && rest.split_whitespace().count() <= 8 {
+                    let pair = format!("{label}={}", rest.chars().take(48).collect::<String>());
+                    if !pairs.iter().any(|p| p.starts_with(&format!("{label}="))) { pairs.push(pair); }
+                }
+            }
+        }
+    }
+    // Flattened text: distinct field labels present with following words.
+    if pairs.len() < 2 {
+        for label in FIELD_LABELS {
+            if has_phrase(&normalized, label) && !pairs.iter().any(|p| p.starts_with(&format!("{label}="))) {
+                pairs.push(format!("{label}=present"));
+            }
+        }
+    }
+    let emails = text.matches('@').count();
+    let phone_lines = lines.iter().filter(|l| l.chars().filter(|c| c.is_ascii_digit()).count() >= 7
+        && !normalize_words(l).starts_with("id ")).count();
+    let repeated_rows = emails.max(phone_lines.saturating_sub(1));
+    let has_search = has_any(&normalized, &["search", "filter"]);
+    let marker = has_any(&normalized, &["detail", "details", "profile", "overview", "summary", "info"]);
+    let secondary = [
+        text.contains('@'),
+        phone_lines >= 1,
+        has_any(&normalized, &["synced", "active", "inactive", "pending", "completed", "in stock", "out of stock", "shipped", "delivered"]),
+        lines.iter().any(|l| normalize_words(l).starts_with("id ")),
+        has_any(&normalized, &["created", "updated", "due", "price", "total", "sku"]),
+    ].iter().filter(|v| **v).count();
+    let mut score = 0usize;
+    let mut signals = Vec::new();
+    if marker { score += 2; signals.push("detail_marker".into()); }
+    if pairs.len() >= 2 { score += pairs.len().min(5); signals.push(format!("label_value_pairs={}", pairs.len())); }
+    if secondary >= 2 { score += 2; signals.push(format!("secondary_fields={secondary}")); }
+    if has_any(&normalized, &["edit", "delete", "remove", "share", "archive"]) { score += 1; signals.push("entity_actions".into()); }
+    if has_search { score = score.saturating_sub(3); signals.push("search_present".into()); }
+    if repeated_rows >= 2 { score = score.saturating_sub(3); signals.push(format!("repeated_rows={repeated_rows}")); }
+    DetailEvidence { score, pairs, signals, repeated_rows, has_search }
+}
+
 /// Structural screen classification. No app nouns: editable fields, search
 /// field, repeated rows, primary button position, and dialog buttons decide.
 pub fn classify_screen(text: &str, tree: &str) -> ScreenKind {
@@ -397,25 +509,34 @@ pub fn classify_screen(text: &str, tree: &str) -> ScreenKind {
         if role.contains("switch") || role.contains("checkbox") || role.contains("toggle") || role.contains("radio") { switches += 1; }
         if role.contains("recyclerview") || role.contains("listview") || role.contains("lazycolumn") { rows += 3; }
     }
-    let field_words = ["title", "name", "description", "notes", "note", "password", "username", "amount", "date", "comment", "message", "subject", "body", "label", "value"]
+    let field_words = ["title", "name", "description", "notes", "note", "password", "username", "amount", "date", "comment", "message", "subject", "body", "label", "value", "email", "phone", "city", "address", "price", "quantity"]
         .iter().filter(|f| has_phrase(&t, f)).count();
     let primary = has_any(&t, &["save", "submit", "create", "add", "update", "done", "continue", "next", "login", "sign in", "send", "confirm", "apply", "publish", "post"]);
     let entry = has_any(&t, &["new", "add", "create", "plus"]);
     let search = has_phrase(&t, "search") || has_phrase(&t, "filter") || has_phrase(&t, "find");
     let repeated_values = text.matches('@').count() + text.lines().filter(|l| l.chars().filter(|c| c.is_ascii_digit()).count() >= 7).count();
+    let detail = detail_evidence(text, tree);
     let mut form_score = 0usize;
     if editable >= 1 { form_score += editable.min(3) + 1; }
     if field_words >= 2 { form_score += 2; }
     if primary && (editable >= 1 || field_words >= 2) { form_score += 2; }
-    if has_any(&t, &["required", "is required", "please enter", "enter your"]) { form_score += 1; }
+    let required = has_any(&t, &["required", "is required", "please enter", "enter your"]);
+    if required { form_score += 1; }
     let mut list_score = rows;
     if search { list_score += 2; }
     if entry { list_score += 1; }
     if repeated_values >= 2 { list_score += 3; } else if repeated_values == 1 { list_score += 1; }
     if clickable >= 6 { list_score += 1; }
     if switches >= 2 { list_score += 1; }
+    // A filled form can contain many label/value pairs; editable fields,
+    // required hints and a primary submit keep it a form, not a detail.
+    if form_score >= 5 && (editable >= 1 || (required && primary)) { return ScreenKind::Form; }
+    if detail.score >= 5 && detail.pairs.len() >= 2 && !detail.has_search && detail.repeated_rows < 2 {
+        return ScreenKind::Detail;
+    }
     if list_score >= 4 && list_score > form_score { return ScreenKind::List; }
     if form_score >= 4 { return ScreenKind::Form; }
+    if detail.score >= 4 && detail.pairs.len() >= 2 && !search { return ScreenKind::Detail; }
     let has_edit = has_phrase(&t, "edit");
     let has_delete = has_any(&t, &["delete", "remove", "archive"]);
     if has_edit && has_delete { return ScreenKind::Detail; }
@@ -857,17 +978,22 @@ impl Harness {
                     }
                 }
                 CheckKind::DetailVisible(v) => {
-                    // Outcome: value visible on a detail screen, or on a
-                    // non-list/non-form screen reached by a transition
-                    // from the list/search state. Still being on the list
-                    // does not pass read.
+                    // Outcome: value visible outside an editor plus
+                    // structural detail evidence. A list/search row or a
+                    // form field alone never passes; a misclassified
+                    // coarse kind cannot block strong label/value proof.
                     let transitioned = pending_before.as_ref().is_some_and(|(kind, template, _, _)| {
                         matches!(kind, ScreenKind::List | ScreenKind::SearchEmpty) && *template != obs.template
                     });
                     let detail_like = obs.kind == ScreenKind::Detail
-                        || (transitioned && !matches!(obs.kind, ScreenKind::List | ScreenKind::Form | ScreenKind::SearchEmpty));
-                    (obs.contains(v) && detail_like,
-                     format!("detail outcome {v:?} visible screen={} transitioned={transitioned}", obs.kind.as_str()))
+                        || (obs.detail_score >= 5 && obs.detail_pairs.len() >= 2)
+                        || (transitioned && obs.detail_pairs.len() >= 2
+                            && !matches!(obs.kind, ScreenKind::Form | ScreenKind::SearchEmpty));
+                    let blocked_context = matches!(obs.kind, ScreenKind::Form | ScreenKind::SearchEmpty)
+                        || (obs.kind == ScreenKind::List && obs.detail_score < 5);
+                    (obs.contains(v) && detail_like && !blocked_context,
+                     format!("detail outcome {v:?} visible screen={} detail_score={} pairs={:?} signals={:?} transitioned={transitioned}",
+                        obs.kind.as_str(), obs.detail_score, obs.detail_pairs, obs.detail_signals))
                 }
                 CheckKind::SuccessText => {
                     // Final or transient (storyboard/OCR intermediate)
@@ -925,11 +1051,9 @@ impl Harness {
             if before.template != obs.template {
                 push(format!("template_changed {}({}) -> {}({})", before.kind.as_str(), before.template, obs.kind.as_str(), obs.template), &mut events);
             }
-            let diff = text_diff_summary(&before.normalized, &obs.normalized);
-            if diff != "text unchanged" {
-                if diff.contains("added=") { push(format!("text_appeared {}", diff.chars().take(160).collect::<String>()), &mut events); }
-                if diff.contains("removed=") { push(format!("text_disappeared {}", diff.chars().take(160).collect::<String>()), &mut events); }
-            }
+            let (added, removed) = meaningful_text_diff(&before.normalized, &obs.normalized);
+            if !added.is_empty() { push(format!("text_appeared added={added:?}"), &mut events); }
+            if !removed.is_empty() { push(format!("text_disappeared removed={removed:?}"), &mut events); }
             if before.kind != ScreenKind::Dialog && obs.kind == ScreenKind::Dialog { push("dialog_opened".into(), &mut events); }
             if before.kind == ScreenKind::Dialog && obs.kind != ScreenKind::Dialog { push("dialog_closed".into(), &mut events); }
             let loading = |o: &Observation| has_any(&o.normalized, &["loading", "please wait", "fetching", "syncing", "refreshing", "connecting", "initializing", "preparing", "just a moment"]);
@@ -1225,11 +1349,22 @@ impl Harness {
     }
 }
 
+fn meaningful_word(word: &str) -> bool {
+    // Pure numbers, clock/RAM/cache/status fragments flap every capture
+    // and are not checker evidence. Alphanumeric ids with letters stay.
+    if word.chars().all(|c| c.is_ascii_digit() || c == '.') { return false; }
+    if matches!(word, "ram" | "cache" | "mb" | "gb" | "kb" | "battery" | "charging" | "am" | "pm") { return false; }
+    if ["mb", "gb", "kb", "tb"].iter().any(|u| word.strip_suffix(u).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.'))) { return false; }
+    word.chars().any(|c| c.is_ascii_alphabetic())
+}
+pub fn meaningful_text_diff(before: &str, after: &str) -> (Vec<String>, Vec<String>) {
+    let before_set: BTreeSet<&str> = before.split_whitespace().filter(|w| meaningful_word(w)).collect();
+    let after_set: BTreeSet<&str> = after.split_whitespace().filter(|w| meaningful_word(w)).collect();
+    (after_set.difference(&before_set).take(12).map(|s| s.to_string()).collect(),
+     before_set.difference(&after_set).take(12).map(|s| s.to_string()).collect())
+}
 fn text_diff_summary(before: &str, after: &str) -> String {
-    let before_set: BTreeSet<&str> = before.split_whitespace().collect();
-    let after_set: BTreeSet<&str> = after.split_whitespace().collect();
-    let added: Vec<&str> = after_set.difference(&before_set).take(12).copied().collect();
-    let removed: Vec<&str> = before_set.difference(&after_set).take(12).copied().collect();
+    let (added, removed) = meaningful_text_diff(before, after);
     if added.is_empty() && removed.is_empty() { "text unchanged".into() }
     else { format!("added={added:?} removed={removed:?}") }
 }
@@ -1534,6 +1669,48 @@ mod tests {
         let tree = "0\t0\t0\t720\t100\tec--\tandroid.widget.EditText\tTitle\n1\t0\t120\t720\t220\tec--\tandroid.widget.EditText\tBody\n2\t0\t1100\t720\t1200\tec--\tandroid.widget.Button\tSave";
         assert_eq!(Observation::new("Title Body Save", tree, "e").kind, ScreenKind::Form);
     }
+
+    #[test]
+    fn detail_classification_and_read_outcome_generic() {
+        // Live fixture shape, generic structure: one entity + label/value fields.
+        let detail = obs("CONTACT // DETAIL\nTinyTest-ZZ66M\nSmith\nID: local_123\nEMAIL\ntiny@example.com\nPHONE\n+14155550199\nCITY\n-\nSYNC STATUS\nSYNCED", "detail-live");
+        assert_eq!(detail.kind, ScreenKind::Detail, "score={} pairs={:?} signals={:?}", detail.detail_score, detail.detail_pairs, detail.detail_signals);
+        assert!(detail.detail_pairs.len() >= 3);
+        for (text, fp) in [
+            ("Product detail\nWidget Pro\nPrice\n$49\nSKU\nW-123\nStock\nIn stock\nDescription\nA useful widget", "product"),
+            ("Order summary\nOrder A-42\nTotal\n$120\nStatus\nShipped\nDate\n2026-12-31\nAddress\nMain Street", "order"),
+            ("Note overview\nTrip plan\nCreated\n2026-12-30\nUpdated\n2026-12-31\nTags\nTravel", "note"),
+        ] {
+            assert_eq!(obs(text, fp).kind, ScreenKind::Detail, "{text}");
+        }
+        // Counterexamples stay list/form/search.
+        assert_eq!(obs("Items Search New Alpha a@example.com Beta b@example.com Gamma c@example.com", "listx").kind, ScreenKind::List);
+        assert_eq!(obs("Edit item Title TinyTest-ZZ66M Email tiny@example.com Phone 123 Save required", "formx").kind, ScreenKind::Form);
+        assert_eq!(obs("Search TinyTest-ZZ66M No matching results", "searchx").kind, ScreenKind::SearchEmpty);
+        assert_ne!(obs("Items Search TinyTest-ZZ66M", "rowx").kind, ScreenKind::Detail);
+
+        // Read advances on the same capture, no model done/wait.
+        let tasks = plan_goal("Open Notes and test CRUD", "TinyTest-ZZ66M", &[]);
+        let mut h = Harness::new("goal", "TinyTest-ZZ66M", tasks);
+        h.mark_passed_external("opened");
+        h.tasks[h.active].status = TaskStatus::Passed;
+        h.active = 2;
+        h.tasks[h.active].status = TaskStatus::Active;
+        let out = h.observe(detail);
+        assert!(out.passed_evidence.is_some(), "detail evidence advances read: {:?}", out.check_results);
+        assert_eq!(h.active, 3);
+        assert!(h.tasks[2].check_lines().join(" ").contains("detail_score="));
+    }
+
+    #[test]
+    fn meaningful_diff_filters_numeric_status_noise() {
+        let (added, removed) = meaningful_text_diff(
+            "contacts 122 22mb 26 56 660 alpha",
+            "contacts 34 57 663 7 alpha beta");
+        assert_eq!(added, vec!["beta".to_string()]);
+        assert!(removed.is_empty(), "{removed:?}");
+    }
+
     #[test]
     fn planner_never_requires_action_performed() {
         for goal in [
